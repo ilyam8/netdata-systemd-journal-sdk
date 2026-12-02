@@ -1,6 +1,6 @@
 # SOW Status
 
-Last updated: 2026-10-11
+Last updated: 2026-12-02
 
 ## Current
 
@@ -57,6 +57,9 @@ Last updated: 2026-10-11
   decisions. Not executable until the user explicitly resumes it.
 
 ## Recently Closed Or Completed
+
+- SOW-0179 - Release Go journal writer resources on failed directory open: completed.
+  Backported to the Netdata dependency baseline and verified eager and recovered startup failures.
 
 - SOW-0157 - v0.10.0 Release Preparation: completed in the release PR. Bumps
   Rust metadata and install examples to `0.10.0`, versions the root retention

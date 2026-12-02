@@ -1,6 +1,6 @@
 # SOW Status
 
-Last updated: 2026-10-11
+Last updated: 2026-12-02
 
 This root file is a short convenience index. The canonical detailed SOW ledger
 is `.agents/sow/SOW-status.md`; if summaries differ, the canonical ledger wins.
@@ -46,6 +46,9 @@ is `.agents/sow/SOW-status.md`; if summaries differ, the canonical ledger wins.
 - `SOW-0098-20260607-rust-legacy-core-duplication-debt.md` - open. Follow-up from the Codacy Rust/Go metrics audit for real Rust `jf`/`journal-core` duplication reduction.
 
 ## Done
+
+- SOW-0179 - Release Go journal writer resources on failed directory open: completed.
+  Backported to the Netdata dependency baseline and verified eager and recovered startup failures.
 
 - `SOW-0157-20261011-v0-10-0-release.md` - completed in the release PR.
   Prepared paired `0.10.0` versions, install guidance, root retention release
