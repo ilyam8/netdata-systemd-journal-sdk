@@ -78,14 +78,15 @@ source selection and recovery from an interrupted publication.
 Release `0.11.0` (Go and Rust) hardens readers and writers against damaged and
 interrupted files: readers recover the intact entry prefix and report tail loss,
 detect object chain cycles, and decode complete Zstandard streams; writers
-refuse append targets and timestamps systemd would refuse. It adds boot listing,
-export and JSON entry encoders, Forward Secure Sealing verification-key parsing
-and directional cursor seeks, plus observed-time paging for the Netdata logs
-function. Rust also fixes registry and index-cache handling of relative,
-replaced and retargeted journal files; after a file is moved into a watched tree
-from outside, queries can still use the replaced file's cached index until a
-rescan or cache eviction. Upgrade notes are in [the Go API
-guide](docs/Go-API.md) and [the Rust API guide](docs/Rust-API.md).
+refuse append targets and timestamps systemd would refuse. It adds single-file
+boot listing and `BootListOptions`, export and JSON entry encoders, Forward
+Secure Sealing verification-key parsing and directional cursor seeks, plus
+observed-time paging for the Netdata logs function. Rust also fixes registry
+and index-cache handling of relative, replaced and retargeted journal files;
+after a file is moved into a watched tree from outside, queries can still use
+the replaced file's cached index until a rescan or cache eviction. Upgrade notes
+are in [the Go API guide](docs/Go-API.md) and
+[the Rust API guide](docs/Rust-API.md).
 
 ## Rust Package
 

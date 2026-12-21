@@ -10,9 +10,10 @@ go get github.com/netdata/systemd-journal-sdk/go@v0.11.0
 ```
 
 This release hardens readers and writers against damaged and interrupted
-files and adds boot listing, export and JSON entry encoders, verification-key
-parsing, directional cursor seeks and observed-time paging for the Netdata
-logs function; see [the Go API guide](../docs/Go-API.md) for upgrade notes.
+files and adds single-file boot listing and `BootListOptions`, export and JSON
+entry encoders, verification-key parsing, directional cursor seeks and
+observed-time paging for the Netdata logs function; see
+[the Go API guide](../docs/Go-API.md) for upgrade notes.
 Opt-in dedicated root history retention (`LogConfig.RootRetention`) is
 available since `v0.10.0`. Bounded `IndexedSnapshot` traversal and strict
 offline index verification are available since `v0.9.0`.

@@ -184,10 +184,15 @@ check finds every such break before Netdata upgrades.
    `go vet` and `go test` on them:
 
    ```sh
-   pkgs=$(go list -f '{{.ImportPath}} {{join .Imports " "}} {{join .TestImports " "}} {{join .XTestImports " "}}' ./... \
-     | grep 'github.com/netdata/systemd-journal-sdk/go' | cut -d' ' -f1)
-   go vet $pkgs && go test $pkgs
+   list=$(go list -f '{{.ImportPath}} {{join .Imports " "}} {{join .TestImports " "}} {{join .XTestImports " "}}' ./...) &&
+     pkgs=$(printf '%s\n' "$list" | grep 'github.com/netdata/systemd-journal-sdk/go' | cut -d' ' -f1) &&
+     [ -n "$pkgs" ] &&
+     go vet $pkgs && go test $pkgs
    ```
+
+   The chain stops with a non-zero status when `go list` fails or finds no
+   SDK package; without that, `go vet` and `go test` with no package
+   arguments would check only the current directory and pass.
 
 3. Rust, in `src/crates/Cargo.toml`: Netdata names the SDK crates with
    `journal-sdk-<name>` keys and `package = "systemd-journal-sdk-<name>"`
@@ -197,9 +202,11 @@ check finds every such break before Netdata upgrades.
    `path = "<this checkout>/rust/src/crates/journal-<name>"`, keeping
    `package`: a `version` left next to `path` must match the local `X.Y.Z`,
    and the old pin does not. After publication, remove `path` and set
-   `version = "X.Y.Z"`. Then run `cargo test -p netflow-plugin`. The workspace
-   has git dependencies; `CARGO_NET_GIT_FETCH_WITH_CLI=true` fetches them with
-   your normal git credentials. Point `CARGO_HOME`, `CARGO_TARGET_DIR`,
+   `version = "=X.Y.Z"`, so the check builds exactly the published version
+   rather than any later compatible one. Then run
+   `cargo test -p netflow-plugin`. The workspace has git dependencies;
+   `CARGO_NET_GIT_FETCH_WITH_CLI=true` fetches them with your normal git
+   credentials. Point `CARGO_HOME`, `CARGO_TARGET_DIR`,
    `GOCACHE` and `GOMODCACHE` under `.local/`.
 4. Every compile error must match an entry in the upgrade notes, and every
    failing test must be explained. The changes Netdata needs become the

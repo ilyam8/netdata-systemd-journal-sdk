@@ -32,6 +32,13 @@ matches and struct literals must handle them:
   `Result` alias) and `SdJournal::list_boots` returns
   `std::result::Result<Vec<BootInfo>, Error>` with the facade `Error`, instead
   of `Vec<BootInfo>`.
+- `JournalCursor` gains private fields, so code outside `journal-core` can no
+  longer build it with a struct literal; use `JournalCursor::new()`.
+- `FileIndex::new` takes a new second argument,
+  `source: Option<FileIdentity>`, the identity of the file the index was built
+  from, and `Registry::update_time_range` takes
+  `source: Option<&FileIdentity>` after `file`. `None` skips the replaced-file
+  checks that use it.
 
 `0.11.0` also changes behavior:
 
@@ -43,8 +50,6 @@ matches and struct literals must handle them:
   reports an error without touching a file whose header every open refuses,
   or a compact file larger than 4 GiB. `open_for_archive` still opens other
   refused append targets to close or archive.
-- The lower-level `JournalObject::EXPECTED_TYPE` hint now has a default, so
-  custom object implementations can omit it; existing ones still compile.
 - Ordinary readers recover the intact entry prefix by default when an
   interrupted append leaves the tail unavailable; see
   [[Reader-APIs|Reader APIs]].
@@ -60,6 +65,9 @@ matches and struct literals must handle them:
   moved into a watched tree from outside, the registry does not see the
   replacement, and the old file's cached index can be served until a rescan or
   cache eviction.
+- The minimum dependency versions rise to `ruzstd` `0.9.1`, `zstd` `0.13.4` and
+  `serde_json` `1.0.157`, which fix RustSec advisories. Projects that pin older
+  versions must raise their pins.
 
 Upgrading from Rust `0.9.x`: `0.10.0` adds the public `Config.root_retention`
 field and the `LogLifecycleEvent::Archived` and `WriterError::RootRetention`

@@ -10,22 +10,27 @@ Install the Go submodule:
 go get github.com/netdata/systemd-journal-sdk/go@v0.11.0
 ```
 
-Upgrading from Go `v0.10.x`: `v0.11.0` changes `AddConjunction` and
-`AddDisjunction` on `Reader` and `DirectoryReader` to return `error`. Calls
-written as statements still compile; interfaces that list these methods and
-method values used as `func()` must change. `LogConfig` gains
-`FreshRealtimeSeedUsec`, so unkeyed `LogConfig` literals must add it. New
-sentinel errors `ErrTimestampOutOfRange` and `ErrJournalFileFull` are returned
-by the file writer before it mutates the file. When the active file already has
-entries, `Log` retries an entry that does not fit once in a new file, so an
-entry too large for any file returns `ErrJournalFileFull` after `Log` has
-already rotated; on an empty active file it returns the error without rotating.
+Upgrading from Go `v0.10.x`: `v0.11.0` changes the `AddConjunction` and
+`AddDisjunction` methods of `Reader`, `DirectoryReader` and the facade handle
+returned by the `SdJournalOpen*` functions to return `error`; the standalone
+`SdJournalAddConjunction` and `SdJournalAddDisjunction` functions already did.
+Calls written as statements still compile; interfaces that list these methods
+and method values used as `func()` must change. `LogConfig` gains
+`FreshRealtimeSeedUsec`, so unkeyed `LogConfig` literals must add it, and
+`Options` gains an unexported field, so unkeyed `Options` literals no longer
+compile outside the package and must name their fields. New sentinel errors
+`ErrTimestampOutOfRange` and `ErrJournalFileFull` are returned by the file
+writer before it mutates the file. When the active file already has entries,
+`Log` retries an entry that does not fit once in a new file, so an entry too
+large for any file returns `ErrJournalFileFull` after `Log` has already
+rotated; on an empty active file it returns the error without rotating.
 Behavior changes match Rust: ordinary readers recover the intact entry prefix of
 an interrupted append by default, detected object chain cycles return errors,
 and `NewLog` sets aside an active file systemd would not continue and starts a
 new one. With root retention it archives the file instead, and it reports an
 error without touching a file whose header every open refuses, or a compact file
-larger than 4 GiB.
+larger than 4 GiB. The module now requires `github.com/klauspost/compress`
+`v1.20.2`, which fixes a panic on crafted zstd frames.
 
 Import the journal package:
 

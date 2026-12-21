@@ -37,10 +37,11 @@ Netdata Rust integrations:
 
 Go consumers install `github.com/netdata/systemd-journal-sdk/go@v0.11.0`.
 The paired Rust/Go `0.11.0` release hardens readers and writers against
-damaged and interrupted files, adds boot listing, export and JSON entry
-encoders, verification-key parsing, directional cursor seeks and observed-time
-paging for the Netdata logs function, and fixes Rust registry and index-cache
-handling of relative, replaced and retargeted files, except the stale-index
+damaged and interrupted files, adds single-file boot listing and
+`BootListOptions`, export and JSON entry encoders, verification-key parsing,
+directional cursor seeks and observed-time paging for the Netdata logs
+function, and fixes Rust registry and index-cache handling of relative,
+replaced and retargeted files, except the stale-index
 window for files moved into a watched tree that the registry has not seen
 (tracked by SOW-0186). Root `v0.11.0` and
 submodule `go/v0.11.0` tags must identify the same release source commit, and
