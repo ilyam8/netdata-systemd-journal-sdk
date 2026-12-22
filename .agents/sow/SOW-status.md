@@ -1,6 +1,6 @@
 # SOW Status
 
-Last updated: 2026-12-10
+Last updated: 2026-12-22
 
 ## Completed SDK query work
 
@@ -27,7 +27,7 @@ order; the user may reorder it.
    (decided 2026-11-03: required `--journalctl PATH`).
 10. SOW-0163 - v0.11.0 release (preparation completed 2026-12-10; the user
     released master as-is, so items 5, 7, 8 and 9 are not prerequisites;
-    publication is SOW-0187).
+    published 2026-12-22 in SOW-0187).
 11. SOW-0164 - Netdata SDK-exclusive adoption and vendored journal removal.
 12. SOW-0165 - Fresh-chain realtime default parity (decided 2026-11-03: Rust
     adopts Go's zero floor after a Netdata caller check).
@@ -77,9 +77,6 @@ None.
 - SOW-0125 - Netdata Filter Operators Gap Analysis: feature analysis; needs
   semantic decisions before implementation.
 - SOW-0162 - Publishable C Reader Crate: new, 2026-10-31.
-- SOW-0187 - v0.11.0 Publication: open; activates after the SOW-0163
-  preparation PR merges. Publishes the crates, pushes the paired tags and
-  repeats the Netdata consumer check.
 - SOW-0164 - Netdata SDK-Exclusive Adoption And Vendored Journal Removal:
   supersedes SOW-0049 and SOW-0050. libsystemd stays where available; the SDK
   replaces the vendored reader, with verified feature parity (2026-11-03).
@@ -108,6 +105,11 @@ None.
   Needs a fix-choice decision at activation.
 
 ## Recently Closed Or Completed
+
+- SOW-0187 - v0.11.0 Publication: completed 2026-12-22. Release run
+  51168333679 published all eight crates; annotated `v0.11.0` and
+  `go/v0.11.0` peel to `8b121f5f017f`; `verify-go` and the Netdata consumer
+  check ran against the published versions.
 
 - SOW-0163 - v0.11.0 Release Preparation: completed 2026-12-10 in the release
   PR. Bumps Rust metadata and install examples to `0.11.0`, replaces
