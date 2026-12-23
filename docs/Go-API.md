@@ -582,7 +582,11 @@ ambiguous identities and malformed candidates before pruning. Unrelated caller
 metadata directories, such as `identity/`, are permitted when they contain no
 source candidates and must be readable so inventory can establish that exclusion. A missing or inaccessible root is an error, not zero history.
 This inventory does not verify payloads/indexes or certify provenance. Canonical
-machine-named entries must be directories.
+machine-named entries must be directories. In unreleased source builds, an
+inventory that fails because of one file returns a `*RootRetentionFileError` with
+its `Path`; `Damaged` is true only when the header of that file is invalid, not
+when the file cannot be read, has an unknown format or does not belong under its
+name.
 
 Root close, empty-file disposal and rotation check live-file ownership before
 changing either the held file or its pathname. Archives and lazy successors must
@@ -657,6 +661,10 @@ size remain fixed. Maintenance compares the live allocation geometry with the
 effective policy, so edits reverted before maintenance do not force an archive.
 Each newly created successor receives creation cleanup. Explicit rotation limits
 stay fixed.
+
+In unreleased source builds, a rotation that cannot create the next file emits
+`LogLifecycleArchived` in both retention modes; see
+[[Writer-APIs|Writer APIs]], Full Disks.
 
 Successful root finalization emits `LogLifecycleArchived` before any retention
 deletion, including retired-file maintenance and close. Its `ArchivedPath` names

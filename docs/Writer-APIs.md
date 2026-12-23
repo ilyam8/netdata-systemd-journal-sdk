@@ -109,6 +109,41 @@ The directory writer rotates once on this error and writes the entry to the new
 file; an entry that does not fit an empty file is refused and its clocks do not
 move.
 
+## Full Disks
+
+Unreleased source builds take the disk space of an entry before they write any
+of it. Up to `0.11.0` a growing file got its size but no storage, so on Unix an
+append on a full disk wrote to a mapped block that the file system could not
+provide, and the kernel ended the process with SIGBUS.
+
+- An append that cannot get its space returns the I/O error of the operating
+  system: in Go, `errors.Is(err, syscall.ENOSPC)` on Unix; in Rust,
+  `JournalError::Io`, which `Log` wraps as `WriterError::Journal`. Nothing is
+  written and the writer stays usable, so the same append succeeds once there is
+  space again.
+- A new file that cannot get its first allocation is removed again. The
+  directory writer then applies its retention and tries once more, because its
+  own old files may hold the space. When a rotation still cannot create the next
+  file, the finished file stays archived, the lifecycle event is `Archived`
+  instead of `Rotated`, and a later append creates the next file.
+- Opening an existing file for append first gives storage to the blocks that do
+  not have it. When that fails, the file is unchanged.
+
+An active file therefore occupies its whole size, which grows in 8 MiB steps.
+Archiving it on Linux returns the unused end of that allocation to the file
+system; the file keeps its size and its bytes.
+
+Space is reserved with `fallocate` on Linux, `F_PREALLOCATE` on macOS and
+`posix_fallocate` on FreeBSD. Other Unix systems, and file systems without
+preallocation, get zeros written to the new range. On Windows, setting the size
+of a file already allocates it.
+
+Reserved space is not a guarantee on copy-on-write file systems such as Btrfs
+and ZFS: they need new blocks to rewrite old ones, so a full disk can still
+fault a write in the mapping, as can a device error or a file that someone else
+truncates. The Go writer turns such a fault into an error that wraps
+`ErrWriterFailed`, and the process goes on. The Rust writer does not catch it.
+
 ## Uncertain Failures And Reopen
 
 A mutating append, sync or archive failure poisons the writer. Further mutation

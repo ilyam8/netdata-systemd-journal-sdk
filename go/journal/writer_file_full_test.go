@@ -28,8 +28,8 @@ func TestAppendRefusesEntryThatCouldReachFourGiB(t *testing.T) {
 				t.Fatal(err)
 			}
 			fields := []Field{StringField("MESSAGE", "second")}
-			bound := w.boundEntryGrowth(len(fields), func(i int) uint64 {
-				return uint64(len(fields[i].Name) + 1 + len(fields[i].Value))
+			bound := w.boundEntryGrowth(len(fields), func(i int) (uint64, uint64) {
+				return uint64(len(fields[i].Name)), uint64(len(fields[i].Name) + 1 + len(fields[i].Value))
 			}, 0)
 			before := readFileForTest(t, path)
 			appendOffset := w.appendOffset
@@ -56,6 +56,10 @@ func TestEntryArraysStopDoublingNearTheCeiling(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer w.Close()
+	// Only the arithmetic is under test: pretend that the arena is large enough.
+	arenaSize := w.header.arenaSize
+	w.header.arenaSize = journalCompactSizeMax
+	defer func() { w.header.arenaSize = arenaSize }()
 	w.entryGrowthBound = 4096
 	w.appendOffset = 1 << 20
 	if got := w.entryArrayCapacity(1 << 10); got != 1<<10 {

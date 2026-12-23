@@ -97,6 +97,8 @@ type indexVerifySource struct {
 	ctx    context.Context
 	base   uint64
 	window []byte
+	// readErr is the first error of the operating system.
+	readErr error
 }
 
 func (s *indexVerifySource) Len() uint64 { return s.reader.fileSize }
@@ -118,12 +120,21 @@ func (s *indexVerifySource) Slice(offset, size uint64) ([]byte, error) {
 	if end-base > length {
 		// Unusually large objects get their own read, leaving the scalar window in
 		// place for their headers. This avoids copying the same large payload twice.
-		return (readerVerifySource{reader: s.reader}).Slice(offset, size)
+		data, err := (readerVerifySource{reader: s.reader}).Slice(offset, size)
+		s.noteReadError(err)
+		return data, err
 	}
 	window := make([]byte, int(length))
 	if err := s.reader.readAt(window, base); err != nil {
+		s.noteReadError(err)
 		return nil, err
 	}
 	s.base, s.window = base, window
 	return window[offset-base : end-base], nil
+}
+
+func (s *indexVerifySource) noteReadError(err error) {
+	if s.readErr == nil && systemError(err) {
+		s.readErr = err
+	}
 }

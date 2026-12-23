@@ -974,10 +974,10 @@ fn live_readers_open_and_follow_during_arena_growth() {
                     *hook.borrow_mut() = Some(Box::new(move || {
                         let header = existing.journal_header_ref();
                         assert_eq!(header.n_entries, 1);
-                        assert!(
-                            header.header_size + header.arena_size
-                                > std::fs::metadata(&path).unwrap().len()
-                        );
+                        let end = header.header_size + header.arena_size;
+                        assert!(end > 8 * 1024 * 1024, "the arena did not grow");
+                        // The space is there before the header declares it.
+                        assert!(std::fs::metadata(&path).unwrap().len() >= end);
                         observed_growth.set(true);
                         assert_live_growth_entries(&existing, 1);
                         let opened = JournalFile::<Mmap>::open_path_with_strategy(
@@ -1569,17 +1569,20 @@ fn entry_arrays_stop_doubling_near_the_ceiling() {
     let mut journal_file =
         JournalFile::<MmapMut>::open_for_append(&repo_file, 8 * 1024 * 1024).expect("open");
     let mut writer = JournalWriter::new(&mut journal_file, 2, test_uuid(4)).expect("writer");
+    // Only the arithmetic: a full arena needs no more disk space.
+    let header = journal_file.journal_header_mut();
+    header.arena_size = JOURNAL_APPEND_CEILING - header.header_size;
     writer.entry_growth_bound = 4096;
     writer.append_offset = std::num::NonZeroU64::new(1 << 20).unwrap();
-    assert_eq!(writer.entry_array_capacity(&journal_file, 1024), 1024);
+    assert_eq!(writer.entry_array_capacity(&mut journal_file, 1024), 1024);
     // Room for the reserved growth plus 1023 items, not 1024.
     writer.append_offset =
         std::num::NonZeroU64::new(JOURNAL_APPEND_CEILING - 4096 - (24 + 1023 * 8)).unwrap();
-    assert_eq!(writer.entry_array_capacity(&journal_file, 1023), 1023);
-    assert_eq!(writer.entry_array_capacity(&journal_file, 1024), 4);
+    assert_eq!(writer.entry_array_capacity(&mut journal_file, 1023), 1023);
+    assert_eq!(writer.entry_array_capacity(&mut journal_file, 1024), 4);
     // Outside an append no reservation applies.
     writer.entry_growth_bound = 0;
-    assert_eq!(writer.entry_array_capacity(&journal_file, 1024), 1024);
+    assert_eq!(writer.entry_array_capacity(&mut journal_file, 1024), 1024);
 }
 
 /// Regular files stop at the 4 GiB append ceiling, so a larger max file size

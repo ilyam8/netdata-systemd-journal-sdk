@@ -124,7 +124,8 @@ type LogLifecycleEventType string
 
 const (
 	LogLifecycleCreated LogLifecycleEventType = "created"
-	// LogLifecycleArchived finalizes a root-retention file without a successor.
+	// LogLifecycleArchived finalizes a file without a successor: by root
+	// retention, or by a rotation that could not create the next file.
 	LogLifecycleArchived LogLifecycleEventType = "archived"
 	LogLifecycleRotated  LogLifecycleEventType = "rotated"
 	LogLifecycleDeleted  LogLifecycleEventType = "deleted"
@@ -951,7 +952,18 @@ func (l *Log) ensureWriter(entryOpts EntryOptions, reason LogLifecycleReason) er
 		l.active = l.chainPathFor(opts.SeqnumID, opts.HeadSeqnum, headRealtime)
 	}
 	w, err := Create(l.activePath(), opts)
+	if err != nil && !errors.Is(err, ErrWriterFailed) {
+		// Retention normally runs once the new file exists. On a full disk it has
+		// to run first: it may free the space that the file needs.
+		if err := l.enforceRetention(l.activePath()); err != nil {
+			return err
+		}
+		w, err = Create(l.activePath(), opts)
+	}
 	if err != nil {
+		if !errors.Is(err, ErrWriterFailed) {
+			l.active = ""
+		}
 		return l.recordFailure(err)
 	}
 	l.writer = w
@@ -1001,6 +1013,10 @@ func (l *Log) rotate(entryOpts EntryOptions) error {
 	l.options.SeqnumID = seqnumID
 	l.options.HeadSeqnum = nextSeqnum
 	if err := l.ensureWriter(entryOpts, LogLifecycleReasonRotation); err != nil {
+		if !errors.Is(err, ErrWriterFailed) {
+			// The next append creates the successor, so this file gets its own event.
+			l.emitLifecycle(LogLifecycleEvent{Type: LogLifecycleArchived, Reason: LogLifecycleReasonRotation, ArchivedPath: archivedPath})
+		}
 		return err
 	}
 	l.emitLifecycle(LogLifecycleEvent{

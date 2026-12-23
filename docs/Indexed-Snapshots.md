@@ -158,6 +158,12 @@ arena while still preparing the next entry. Such readers can read already
 committed entries during that growth window. This tolerance does not apply to
 indexed snapshot capture, strict verification or opening a writer for append.
 
+In unreleased source builds, Go `VerifyIndex` returns a `*VerificationError` only
+when the content of the file is damaged. An error of the operating system, such
+as a missing permission or a device error, and `ErrUnsupportedJournal` for a
+format this version does not know come back as they are: they do not show that the
+file is damaged, so do not discard the file because of them.
+
 It does not authenticate sealed TAGs; use the existing keyed verifier for that.
 `VerifyFile`/`verify_file` retain their compatibility-oriented tolerance and do
 not establish this stronger recovery guarantee.

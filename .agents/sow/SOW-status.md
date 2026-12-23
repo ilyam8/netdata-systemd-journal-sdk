@@ -1,6 +1,6 @@
 # SOW Status
 
-Last updated: 2026-12-10
+Last updated: 2026-12-23
 
 ## Completed SDK query work
 
@@ -60,7 +60,9 @@ order; the user may reorder it.
 
 ## Current
 
-None.
+- SOW-0188 - Reserve Disk Space Before A Writer Changes A File: in progress,
+  2026-12-23. A full disk becomes an ordinary error in both writers instead of
+  SIGBUS; Go also survives a fault that reservation cannot prevent.
 
 ## Pending
 

@@ -551,10 +551,12 @@ empty file when needed, and leaves its successor lazy. `Archived` lifecycle
 events describe finalization without a successor; ordinary rotations retain
 their existing `Rotated` event. Successful finalization emits `Archived` before
 any deletion, including retired files and close; empty-file disposal is not an
-archive event. Even eager construction may return without an active file when
-startup maintenance finalizes a recovered file. New root files use the current
-configuration, including compact layout, rather than inheriting the recovered
-file's layout.
+archive event. In unreleased source builds, a rotation that cannot create the
+next file also emits `Archived`, in both retention modes; see
+[[Writer-APIs|Writer APIs]], Full Disks. Even eager construction may return
+without an active file when startup maintenance finalizes a recovered file. New
+root files use the current configuration, including compact layout, rather than
+inheriting the recovered file's layout.
 
 Root maintenance runs on startup (including lazy archived-only histories),
 active-file creation, rotation, `close()` of a nonempty active file, and explicit

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime/debug"
 	"sort"
 	"sync/atomic"
 	"time"
@@ -128,6 +129,9 @@ type Writer struct {
 	entriesSinceLivePublication uint64
 	fieldNamePolicy             FieldNamePolicy
 	legacyUncheckedTimestamps   bool
+	// created means that this writer made the file, so nothing follows its last
+	// object. A file that a crash left open can have data there.
+	created bool
 	// entryGrowthBound is the reserved growth of the entry being appended;
 	// entry arrays stop doubling when doubling would eat into it.
 	entryGrowthBound uint64
@@ -192,6 +196,10 @@ func validateFileMode(mode *os.FileMode) error {
 // The strict writer contract requires explicit non-zero Options.MachineID and
 // Options.BootID. A zero value in either field returns ErrMissingMachineID or
 // ErrMissingBootID before any file mutation.
+//
+// Create reserves the space of the initial file. When the disk is full, or the
+// file cannot be initialized for another reason, it removes the file and
+// returns the cause.
 func Create(path string, opts Options) (*Writer, error) {
 	opts, err := normalizeOptions(opts)
 	if err != nil {
@@ -221,16 +229,30 @@ func Create(path string, opts Options) (*Writer, error) {
 	}
 
 	w := &Writer{
-		file: f, path: path, bootID: opts.BootID,
+		file: f, path: path, bootID: opts.BootID, created: true,
 		compression: opts.Compression, compressThreshold: opts.CompressThresholdBytes, compact: opts.Compact,
 		livePublishEveryEntries:   livePublishEveryEntries(opts),
 		fieldNamePolicy:           opts.FieldNamePolicy,
 		legacyUncheckedTimestamps: opts.legacyUncheckedTimestamps,
 	}
 	if err := w.initialize(opts, plan); err != nil {
-		return nil, errors.Join(w.fail(err), w.release())
+		return nil, w.abandonCreate(err)
 	}
 	return w, nil
+}
+
+// removeJournalFile is replaced by tests to fail.
+var removeJournalFile = os.Remove
+
+// abandonCreate removes the file that could not be initialized, so nothing
+// uncertain stays behind and the caller can try again. The failure is only an
+// ErrWriterFailed when the file is still there.
+func (w *Writer) abandonCreate(cause error) error {
+	releaseErr := w.release()
+	if err := removeJournalFile(w.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return errors.Join(ErrWriterFailed, cause, releaseErr, err)
+	}
+	return errors.Join(cause, releaseErr)
 }
 
 // Open opens a journal file created by this package for appending.
@@ -246,9 +268,10 @@ func Open(path string) (*Writer, error) {
 // entries. For files without a tail boot ID, callers must supply an explicit
 // non-zero Options.BootID before the first append; the writer rejects the
 // append with ErrMissingBootID instead of inventing a value.
-// Errors before mutation leave the file unchanged. Once writable mapping
-// (which may resize the file) begins, failures include ErrWriterFailed because
-// the file may have changed and must be inspected before recovery.
+// Errors before mutation leave the file unchanged. That includes a full disk:
+// opening reserves space for the blocks the file does not have yet. Once
+// writing begins, failures include ErrWriterFailed because the file may have
+// changed and must be inspected before recovery.
 func OpenWithOptions(path string, opts Options) (*Writer, error) {
 	opts = normalizeOpenOptions(opts)
 	if err := validateOpenOptions(opts); err != nil {
@@ -294,7 +317,7 @@ func validateOpenOptions(opts Options) error {
 
 // newAppendWriter opens an existing file for writing. archiveOnly opens are
 // internal: the writer is only closed or archived, never appended to.
-func newAppendWriter(path string, f *os.File, opts Options, archiveOnly bool) (*Writer, error) {
+func newAppendWriter(path string, f *os.File, opts Options, archiveOnly bool) (_ *Writer, err error) {
 	header, err := readAppendHeader(f)
 	if err != nil {
 		return nil, err
@@ -360,15 +383,26 @@ func newAppendWriter(path string, f *os.File, opts Options, archiveOnly bool) (*
 			return nil, err
 		}
 	}
-	// Writable mapping can resize the file. From this boundary onward a failed
-	// open requires verification, just like a failed append or archive mutation.
-	if err := w.mapArena(fileSize); err != nil {
-		return nil, w.fail(err)
+	// Archiving rewrites only the header, which has storage. It must also work
+	// on a full disk, so only a file that takes entries gets its space reserved.
+	mapArena := w.mapArena
+	if archiveOnly {
+		mapArena = w.mapArenaUnreserved
 	}
-	if err := w.writeHeader(); err != nil {
-		return nil, errors.Join(w.fail(err), w.closeArena())
+	if err := mapArena(fileSize); err != nil {
+		return nil, err
+	}
+	// From this boundary onward a failed open requires verification, just like
+	// a failed append or archive mutation.
+	if err := w.publishOpen(); err != nil {
+		return nil, errors.Join(err, w.closeArena())
 	}
 	return w, nil
+}
+
+func (w *Writer) publishOpen() (err error) {
+	defer w.guardArena(debug.SetPanicOnFault(true), &err)
+	return w.fail(w.writeHeader())
 }
 
 func (w *Writer) applyAppendBootID(opts Options) error {
@@ -416,8 +450,7 @@ func validateAppendHeader(header journalHeader) error {
 // sequence in a new one; ErrUnsupportedJournal lets Log do the same.
 // Archive-only opens skip them, so earlier releases' files stay retainable.
 func validateEntryAppendTarget(header journalHeader, fileSize uint64) error {
-	const knownCompatible = compatibleSealed | compatibleTailEntryBootID | compatibleSealedContinuous
-	if header.headerSize != headerSize || header.compatibleFlags&^knownCompatible != 0 ||
+	if header.headerSize != headerSize || header.compatibleFlags&^knownCompatibleFlags != 0 ||
 		header.compatibleFlags&compatibleTailEntryBootID == 0 || header.state == stateArchived {
 		return errUnsupportedJournal
 	}
@@ -488,8 +521,8 @@ func (w *Writer) Append(fields []Field, opts EntryOptions) error {
 		return err
 	}
 	fields = preparedFields
-	return w.appendPayloads(len(fields), func(i int) uint64 {
-		return uint64(len(fields[i].Name) + 1 + len(fields[i].Value))
+	return w.appendPayloads(len(fields), func(i int) (uint64, uint64) {
+		return uint64(len(fields[i].Name)), uint64(len(fields[i].Name) + 1 + len(fields[i].Value))
 	}, func(i int) []byte {
 		field := fields[i]
 		w.payloadScratch = append(w.payloadScratch[:0], field.Name...)
@@ -511,14 +544,19 @@ func (w *Writer) AppendRaw(payloads [][]byte, opts EntryOptions) error {
 		return err
 	}
 	payloads = preparedPayloads
-	return w.appendPayloads(len(payloads), func(i int) uint64 {
-		return uint64(len(payloads[i]))
+	return w.appendPayloads(len(payloads), func(i int) (uint64, uint64) {
+		return uint64(bytes.IndexByte(payloads[i], '=')), uint64(len(payloads[i]))
 	}, func(i int) []byte {
 		return payloads[i]
 	}, opts)
 }
 
-func (w *Writer) appendPayloads(count int, payloadLen func(int) uint64, payloadAt func(int) []byte, opts EntryOptions) (err error) {
+func (w *Writer) appendPayloads(count int, itemLen func(int) (name, payload uint64), payloadAt func(int) []byte, opts EntryOptions) (err error) {
+	defer w.guardArena(debug.SetPanicOnFault(true), &err)
+	return w.appendEntry(count, itemLen, payloadAt, opts)
+}
+
+func (w *Writer) appendEntry(count int, itemLen func(int) (name, payload uint64), payloadAt func(int) []byte, opts EntryOptions) (err error) {
 	if count == 0 {
 		return errEntryEmpty
 	}
@@ -527,9 +565,14 @@ func (w *Writer) appendPayloads(count int, payloadLen func(int) uint64, payloadA
 	if err != nil {
 		return err
 	}
-	bound := w.boundEntryGrowth(count, payloadLen, opts.RealtimeUsec)
+	bound := w.boundEntryGrowth(count, itemLen, opts.RealtimeUsec)
 	if w.appendOffset > journalAppendCeiling || bound > journalAppendCeiling-w.appendOffset {
 		return ErrJournalFileFull
+	}
+	// Take the space of the whole entry before writing any of it. A full disk is
+	// then an error that leaves the file and the writer as they were.
+	if err := w.ensureArenaSize(w.appendOffset + bound); err != nil {
+		return err
 	}
 	w.entryGrowthBound = bound
 	defer func() { w.entryGrowthBound = 0 }()
@@ -592,11 +635,11 @@ var ErrJournalFileFull = errors.New("journal: journal file full")
 const journalAppendCeiling = journalCompactSizeMax &^ (fileSizeIncrease - 1)
 
 // boundEntryGrowth bounds the bytes one entry can append from payload sizes
-// alone, without lookups: every item as a new DATA and FIELD object (a field
-// name is shorter than its payload) with a minimum entry array, the ENTRY
-// object, a minimum global entry array, and the TAGs of the epochs crossed.
+// and field name sizes alone, without lookups: every item as a new DATA and
+// FIELD object with a minimum entry array, the ENTRY object, a minimum global
+// entry array, and the TAGs of the epochs crossed.
 // The result saturates above journalAppendCeiling.
-func (w *Writer) boundEntryGrowth(count int, payloadLen func(int) uint64, realtime uint64) uint64 {
+func (w *Writer) boundEntryGrowth(count int, itemLen func(int) (name, payload uint64), realtime uint64) uint64 {
 	itemSize := uint64(regularEntryItemSize)
 	if w.compact {
 		itemSize = compactEntryItemSize
@@ -605,11 +648,11 @@ func (w *Writer) boundEntryGrowth(count int, payloadLen func(int) uint64, realti
 	dataHeader := w.dataPayloadOffset()
 	bound := align8(entryObjectHeaderSize+uint64(count)*itemSize) + minArray
 	for i := 0; i < count; i++ {
-		n := payloadLen(i)
-		if n > journalAppendCeiling || bound > journalAppendCeiling {
+		name, payload := itemLen(i)
+		if payload > journalAppendCeiling || bound > journalAppendCeiling {
 			return journalAppendCeiling + 1
 		}
-		bound += align8(dataHeader+n) + align8(fieldObjectHeaderSize+n) + minArray
+		bound += align8(dataHeader+payload) + align8(fieldObjectHeaderSize+name) + minArray
 	}
 	if w.seal != nil {
 		// prepareEntryOptions validated the epoch, so this cannot fail.
@@ -625,7 +668,8 @@ func (w *Writer) boundEntryGrowth(count int, payloadLen func(int) uint64, realti
 
 // entryArrayCapacity returns the doubled capacity, or the 4-slot minimum the
 // growth bound reserved when doubling could leave the rest of the entry
-// without room below the ceiling. Readers use each array's own size.
+// without room below the ceiling, or when the disk has no space for it.
+// Readers use each array's own size.
 func (w *Writer) entryArrayCapacity(capacity uint64) uint64 {
 	if capacity <= 4 || w.entryGrowthBound == 0 {
 		return capacity
@@ -637,6 +681,9 @@ func (w *Writer) entryArrayCapacity(capacity uint64) uint64 {
 	room := journalAppendCeiling - reserve
 	if capacity > room/w.offsetArrayItemSize() ||
 		align8(offsetArrayObjectHeaderSize+capacity*w.offsetArrayItemSize()) > room {
+		return 4
+	}
+	if w.ensureArenaSize(reserve+align8(offsetArrayObjectHeaderSize+capacity*w.offsetArrayItemSize())) != nil {
 		return 4
 	}
 	return capacity
@@ -783,10 +830,11 @@ func (w *Writer) publishEntryObject(entryOffset uint64, items []entryItem, entry
 }
 
 // Sync flushes file data and metadata to disk.
-func (w *Writer) Sync() error {
+func (w *Writer) Sync() (err error) {
 	if err := w.writable(); err != nil {
 		return err
 	}
+	defer w.guardArena(debug.SetPanicOnFault(true), &err)
 	if err := w.writeHeader(); err != nil {
 		return w.fail(err)
 	}
@@ -812,17 +860,22 @@ func (w *Writer) closeWithState(state uint8) error {
 	}
 	if w.failure == nil {
 		w.header.state = state
-		if err := w.writeHeader(); err != nil {
-			w.fail(err)
-		} else {
-			w.fail(w.syncArena())
-		}
+		_ = w.publishState()
 	}
 	closeErr := w.release()
 	if w.failure != nil {
 		return errors.Join(w.failure, closeErr)
 	}
 	return w.fail(closeErr)
+}
+
+// publishState writes and syncs the header; a failure stays in w.failure.
+func (w *Writer) publishState() (err error) {
+	defer w.guardArena(debug.SetPanicOnFault(true), &err)
+	if err := w.writeHeader(); err != nil {
+		return w.fail(err)
+	}
+	return w.fail(w.syncArena())
 }
 
 // release never writes metadata or syncs an uncertain journal.
@@ -839,7 +892,8 @@ func (w *Writer) CurrentSize() uint64 {
 }
 
 // ArchiveTo marks the journal archived, renames it, syncs the parent
-// directory, and closes it.
+// directory, and closes it. On Linux it returns the unused space at the end of
+// the file to the file system; the file size does not change.
 func (w *Writer) ArchiveTo(path string) error {
 	return w.archiveTo(path, true)
 }
@@ -853,10 +907,12 @@ func (w *Writer) archiveTo(path string, syncOnArchive bool) (err error) {
 			err = w.fail(err)
 		}
 	}()
+	defer w.guardArena(debug.SetPanicOnFault(true), &err)
 	w.header.state = stateArchived
 	if err := w.writeHeader(); err != nil {
 		return err
 	}
+	w.releaseUnusedSpace()
 	if syncOnArchive {
 		if err := syncArchiveJournalFile(w); err != nil {
 			return err

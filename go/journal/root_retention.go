@@ -3,6 +3,7 @@ package journal
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -28,6 +29,27 @@ type RootRetentionInventory struct {
 	Bytes uint64
 }
 
+// RootRetentionFileError names the owned file that makes a root inventory fail.
+// Unwrap returns the cause.
+type RootRetentionFileError struct {
+	Path string
+	// Damaged means that the header of the file is invalid. It is false when the
+	// file could not be read, uses a format this version does not know, or is
+	// valid but does not belong under its name.
+	Damaged bool
+	Err     error
+}
+
+func (e *RootRetentionFileError) Error() string { return e.Path + ": " + e.Err.Error() }
+
+func (e *RootRetentionFileError) Unwrap() error { return e.Err }
+
+func newRootFileError(path string, err error) error {
+	// A file that ends inside its header is damaged like one with a bad header.
+	damaged := errors.Is(err, io.EOF) || !systemError(err) && errors.Is(err, errInvalidJournal)
+	return &RootRetentionFileError{Path: path, Damaged: damaged, Err: err}
+}
+
 // InspectRootRetention inspects a dedicated root/source using only directory
 // entries, stat and fixed-size headers. A missing or inaccessible root returns
 // its filesystem error.
@@ -36,6 +58,7 @@ type RootRetentionInventory struct {
 // Verify recovered active files before opening a RootRetention Log. Symlinks,
 // quarantine names, malformed source candidates and identity mismatches fail
 // the whole inventory; an error never represents empty or partial success.
+// A *RootRetentionFileError names the file when one file is the reason.
 func InspectRootRetention(dir, source string) (RootRetentionInventory, error) {
 	if dir == "" {
 		return RootRetentionInventory{}, errInvalidJournal
@@ -228,19 +251,22 @@ func inspectRootMachine(dir, source string, machine UUID) ([]RootRetentionFile, 
 func inspectRootFile(path, source string, machine UUID) (RootRetentionFile, error) {
 	f, err := openReaderFile(path)
 	if err != nil {
-		return RootRetentionFile{}, err
+		return RootRetentionFile{}, newRootFileError(path, err)
 	}
 	defer f.Close()
 	h, err := readAppendHeader(f)
 	if err != nil {
-		return RootRetentionFile{}, fmt.Errorf("%s: %w", path, err)
+		return RootRetentionFile{}, newRootFileError(path, err)
 	}
 	info, err := f.Stat()
 	if err != nil {
-		return RootRetentionFile{}, err
+		return RootRetentionFile{}, newRootFileError(path, err)
 	}
-	if err = validateRootHeader(h, uint64(info.Size()), machine); err != nil {
-		return RootRetentionFile{}, fmt.Errorf("%s: %w", path, err)
+	if err = validateRootHeader(h, uint64(info.Size())); err != nil {
+		return RootRetentionFile{}, newRootFileError(path, err)
+	}
+	if h.machineID != machine {
+		return RootRetentionFile{}, rootCandidateError(path, "machine directory disagrees with header")
 	}
 	active := filepath.Base(path) == source+".journal"
 	if !active && (filepath.Base(path) != rootArchiveName(source, h) || h.state != stateArchived || h.nEntries == 0) {
@@ -249,7 +275,7 @@ func inspectRootFile(path, source string, machine UUID) (RootRetentionFile, erro
 	return RootRetentionFile{Path: path, MachineID: h.machineID, SeqnumID: h.seqnumID, Bytes: uint64(info.Size()), Entries: h.nEntries, HeadSeqnum: h.headEntrySeqnum, TailSeqnum: h.tailEntrySeqnum, HeadRealtime: h.headEntryRealtime, TailRealtime: h.tailEntryRealtime, Active: active, header: h}, nil
 }
 
-func validateRootHeader(h journalHeader, size uint64, machine UUID) error {
+func validateRootHeader(h journalHeader, size uint64) error {
 	if err := validateAppendHeader(h); err != nil {
 		return err
 	}
@@ -259,7 +285,7 @@ func validateRootHeader(h journalHeader, size uint64, machine UUID) error {
 	if err := h.validateEmptyEntryMetadata(); err != nil {
 		return err
 	}
-	if h.machineID != machine || isZeroUUID(h.fileID) || isZeroUUID(h.seqnumID) || h.state > stateArchived {
+	if isZeroUUID(h.fileID) || isZeroUUID(h.seqnumID) || h.state > stateArchived {
 		return errInvalidJournal
 	}
 	if h.nEntries > 0 && (h.entryArrayOffset == 0 || h.headEntrySeqnum == 0 || h.tailEntrySeqnum < h.headEntrySeqnum || h.tailEntrySeqnum-h.headEntrySeqnum < h.nEntries-1 || h.tailEntryRealtime < h.headEntryRealtime) {
@@ -273,7 +299,7 @@ func rootArchiveName(source string, h journalHeader) string {
 }
 
 func rootCandidateError(path, why string) error {
-	return fmt.Errorf("%w: %s: %s", errInvalidJournal, path, why)
+	return &RootRetentionFileError{Path: path, Err: fmt.Errorf("%w: %s", errInvalidJournal, why)}
 }
 
 // RootRetentionResult describes the latest maintenance attempt. Inventory is a

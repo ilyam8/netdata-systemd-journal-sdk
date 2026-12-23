@@ -87,9 +87,11 @@ Use when changing the Rust or Go journalctl commands.
 
 Use when changing writer publication, arena growth or live readers.
 
-- Distinguish live mapping/access bounds from stable-file integrity checks. A
-  writer may publish rounded arena capacity before physical allocation reaches
-  it. Ordinary readers must still read committed entries safely; excluded-writer
+- Distinguish live mapping/access bounds from stable-file integrity checks. The
+  current SDK writers allocate the file before they declare the arena, but SDK
+  writers up to `0.11.0` and other writers may publish rounded arena capacity
+  before physical allocation reaches it. Ordinary readers must still read
+  committed entries safely; excluded-writer
   snapshots, strict verification and append-open retain declared-arena checks.
   Exercise the actual DATA-preparation window and physical growth boundary, not
   only completed appends. `tests/interoperability/run_live_growth.py` supplies
@@ -104,6 +106,24 @@ Use when changing writer publication, arena growth or live readers.
   verify and final reads.
 - The reusable live-concurrency harness is under `tests/conformance/live/`. Writer tests should use the configured monotonically increasing sequence field, default `LIVE_SEQ`, so stock readers prove complete ordered visibility.
 - Stock reader harness adapters may retry transient active-writer `ENODATA` open/read failures or partial snapshots only while the writer is active. After the writer exits, final ordered reads and `journalctl --verify --file` must pass.
+
+## Full disk and space reservation
+
+Use when changing arena growth, file creation, append-open or archiving.
+
+- Mocked refusals run everywhere: Go `reserveSpace`, Rust `REFUSE_RESERVATION`.
+  They prove that nothing is mutated before the space exists, not that the space
+  exists.
+- For a real full disk, mount a small file system (tmpfs 40 MiB, ext4 200 MiB, XFS
+  320 MiB) in a privileged Linux container, set `JOURNAL_SDK_SMALL_FS` to its path and run Go
+  `TestLogOnRealFullFileSystem` and Rust `log_on_a_real_full_file_system`. Cover
+  tmpfs, ext4 and XFS. A process that dies with SIGBUS (exit 135) is the failure
+  these tests exist for. On Btrfs a rewrite can still fault: Go must return
+  `ErrWriterFailed` and go on; Rust has no such protection.
+- Run Rust tests as a non-root user: root ignores the directory permissions that
+  some of them use.
+- Allocation must not change bytes: rerun `run_byte_identity.py --final-state all`
+  and compare a file that grows several times.
 
 ## Root retention and fixed-header validation
 

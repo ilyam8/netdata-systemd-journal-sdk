@@ -589,6 +589,9 @@ impl JournalWriter {
         {
             return Err(JournalError::JournalFileFull);
         }
+        // Take the space of the whole entry before writing any of it. A full
+        // disk is then an error that leaves the file and the writer as they were.
+        self.reserve_arena(journal_file, append_offset + bound)?;
         self.entry_growth_bound = bound;
         let result = self.add_bounded_entry(
             journal_file,
@@ -603,10 +606,10 @@ impl JournalWriter {
         result
     }
 
-    /// Bounds the bytes one entry can append from payload sizes alone, without
-    /// lookups: every field as a new DATA and FIELD object (a field name is
-    /// shorter than its payload) with a minimum entry array, the ENTRY object, a
-    /// minimum global entry array, and the TAGs it may write. Saturates above
+    /// Bounds the bytes one entry can append from payload sizes and field name
+    /// sizes alone, without lookups: every field as a new DATA and FIELD object
+    /// with a minimum entry array, the ENTRY object, a minimum global entry
+    /// array, and the TAGs it may write. Saturates above
     /// `JOURNAL_APPEND_CEILING`.
     pub(super) fn bound_entry_growth(
         &self,
@@ -632,8 +635,10 @@ impl JournalWriter {
             if n > JOURNAL_APPEND_CEILING || bound > JOURNAL_APPEND_CEILING {
                 return Ok(OVER);
             }
-            bound +=
-                align(Self::data_object_size(is_compact, n)) + align(field_header + n) + min_array;
+            let name = field.field_name().map_or(n, |name| name.len() as u64);
+            bound += align(Self::data_object_size(is_compact, n))
+                + align(field_header + name)
+                + min_array;
         }
         if let Some(seal) = &self.seal {
             // add_entry_fields_with_options validated the epoch.
@@ -655,10 +660,11 @@ impl JournalWriter {
 
     /// Returns the doubled capacity, or the 4-slot minimum the growth bound
     /// reserved when doubling could leave the rest of the entry without room
-    /// below the ceiling. Readers use each array's own size.
+    /// below the ceiling, or when the disk has no space for it. Readers use each
+    /// array's own size.
     pub(super) fn entry_array_capacity(
         &self,
-        journal_file: &JournalFile<MmapMut>,
+        journal_file: &mut JournalFile<MmapMut>,
         capacity: u64,
     ) -> u64 {
         if capacity <= 4 || self.entry_growth_bound == 0 {
@@ -673,15 +679,46 @@ impl JournalWriter {
             return 4;
         };
         let item = if is_compact { 4 } else { 8 };
-        if capacity > room / item
-            || align(
-                std::mem::size_of::<super::object::OffsetArrayObjectHeader>() as u64
-                    + capacity * item,
-            ) > room
-        {
+        if capacity > room / item {
+            return 4;
+        }
+        let array = align(
+            std::mem::size_of::<super::object::OffsetArrayObjectHeader>() as u64 + capacity * item,
+        );
+        if array > room || self.reserve_arena(journal_file, reserve + array).is_err() {
             return 4;
         }
         capacity
+    }
+
+    /// Grows the arena to reach `end`. A failure changes neither the file nor
+    /// the writer.
+    fn reserve_arena(&self, journal_file: &mut JournalFile<MmapMut>, end: u64) -> Result<()> {
+        let header = journal_file.journal_header_ref();
+        let header_size = header.header_size;
+        let old_size = header_size
+            .checked_add(header.arena_size)
+            .ok_or(JournalError::ObjectExceedsFileBounds)?;
+        if end <= old_size {
+            return Ok(());
+        }
+        let new_size = round_up_to_file_size_increment(end)?;
+        // The append pre-check keeps entries below this; a file at 4 GiB would
+        // truncate the tail entry array hint and compact offsets.
+        if new_size > JOURNAL_COMPACT_SIZE_MAX {
+            return Err(JournalError::ObjectExceedsFileBounds);
+        }
+        journal_file.grow_file(new_size)?;
+        journal_file.journal_header_mut().arena_size = new_size - header_size;
+        Ok(())
+    }
+
+    /// Returns the space after the last object to the file system; the file size
+    /// does not change. Only for a file that this writer created and that takes
+    /// no more entries: a file that a crash left open can have data there.
+    #[doc(hidden)]
+    pub fn release_unused_space(&self, journal_file: &mut JournalFile<MmapMut>) {
+        journal_file.release_space_from(self.append_offset.get().next_multiple_of(4096));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -928,25 +965,7 @@ impl JournalWriter {
             .checked_add(object_size)
             .ok_or(JournalError::ObjectExceedsFileBounds)?;
         self.num_written_objects += 1;
-
-        let header = journal_file.journal_header_mut();
-        let old_size = header
-            .header_size
-            .checked_add(header.arena_size)
-            .ok_or(JournalError::ObjectExceedsFileBounds)?;
-        if self.append_offset.get() > old_size {
-            let new_size = round_up_to_file_size_increment(self.append_offset.get())?;
-            // The append pre-check keeps entries below this; a file at 4 GiB
-            // would truncate the tail entry array hint and compact offsets.
-            if new_size > JOURNAL_COMPACT_SIZE_MAX {
-                return Err(JournalError::ObjectExceedsFileBounds);
-            }
-            header.arena_size = new_size
-                .checked_sub(header.header_size)
-                .ok_or(JournalError::ObjectExceedsFileBounds)?;
-        }
-
-        Ok(())
+        self.reserve_arena(journal_file, self.append_offset.get())
     }
 
     fn entry_added(

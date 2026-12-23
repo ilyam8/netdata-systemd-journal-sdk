@@ -753,6 +753,21 @@ Current shared high-level directory writer API slice:
   `2^32 - 1`. Log rotates once on this error when the active file holds
   entries and retries the same entry; otherwise it returns the error with its
   clocks unchanged.
+- Rust and Go writers reserve the storage of a whole entry, by the bound above,
+  before the entry mutates the file, and reserve the storage of a new file and
+  of an existing file opened for append. A full disk MUST be an ordinary I/O
+  error that leaves the file and the writer as they were; it MUST NOT poison the
+  writer. The declared arena MUST NOT exceed the allocated file. Entry arrays
+  that cannot get storage for the doubled size shrink to 4 slots. A new file that
+  cannot be initialized is removed; Log then applies retention and retries once.
+  A rotation without a successor emits `Archived` with the rotation reason.
+  Archiving releases the unused end of the allocation (Linux, best effort) and
+  MUST keep size and bytes, so byte identity with systemd is unaffected.
+- Storage comes from `fallocate`, `F_PREALLOCATE` or `posix_fallocate`; other
+  Unix systems and file systems without preallocation get written zeros. Windows
+  allocates when the size is set. Reservation does not cover copy-on-write
+  rewrites, device errors or truncation by others. By user decision 2026-12-23
+  only Go turns the resulting memory fault into `ErrWriterFailed`.
 - Readers refuse header state values above ARCHIVED and sealed headers too
   short to hold `n_entry_arrays`, and ignore the 32-bit tail entry array hint
   when the declared arena ends above 4 GiB.
@@ -1691,6 +1706,11 @@ Historical/layout/compression support is shared with existing readers.
 Strict VerifyIndex/verify_index MUST certify full bidirectional native index
 membership before uncertain files are reused; the compatibility verifier remains
 separate. This offline check has graph-sized time and memory, not query-open cost.
+Go `VerifyIndex` MUST return `*VerificationError` only for damaged content.
+Operating-system errors and `ErrUnsupportedJournal` MUST come back as they are, so
+that a caller never discards a healthy file it could not read. A failed Go root
+inventory names the file in `*RootRetentionFileError` and marks it `Damaged` only
+when its header is invalid.
 Strict verification MUST bound every committed object by the declared arena,
 not just physical preallocation. Snapshot capture and append-open MUST reject
 declared extents that exclude their required objects before variable index

@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"runtime/debug"
 )
 
 const defaultJournalFileMode os.FileMode = 0o640
@@ -136,7 +137,14 @@ func prepareInitialFile(opts Options) (initialFile, error) {
 	return plan, nil
 }
 
-func (w *Writer) initialize(opts Options, plan initialFile) error {
+func (w *Writer) initialize(opts Options, plan initialFile) (err error) {
+	oldPanicOnFault := debug.SetPanicOnFault(true)
+	defer func() {
+		debug.SetPanicOnFault(oldPanicOnFault)
+		if fault := w.arenaFault(recover()); fault != nil {
+			err = fault
+		}
+	}()
 	layout, fileSize := plan.layout, plan.fileSize
 	incFlags := initialIncompatibleFlags(opts)
 	compatibleFlags := uint32(compatibleTailEntryBootID)
@@ -152,12 +160,6 @@ func (w *Writer) initialize(opts Options, plan initialFile) error {
 	if err := w.mapArena(fileSize); err != nil {
 		return err
 	}
-	arenaMapped := true
-	defer func() {
-		if arenaMapped {
-			_ = w.closeArena()
-		}
-	}()
 	if err := w.writeHeader(); err != nil {
 		return err
 	}
@@ -166,12 +168,8 @@ func (w *Writer) initialize(opts Options, plan initialFile) error {
 	}
 
 	if w.seal != nil {
-		if err := w.appendFirstTag(); err != nil {
-			return err
-		}
+		return w.appendFirstTag()
 	}
-
-	arenaMapped = false
 	return nil
 }
 
@@ -260,12 +258,21 @@ func newInitialHeader(opts Options, layout initialLayout, fileSize uint64, compa
 	}
 }
 
-// newWriterArena is replaced by tests to fail after the file was truncated.
+// newWriterArena is replaced by tests to fail.
 var newWriterArena = newMappedArena
 
 func (w *Writer) mapArena(size uint64) error {
 	arena, err := newWriterArena(w.file, size)
 	if err != nil {
+		return err
+	}
+	w.arena = arena
+	return nil
+}
+
+func (w *Writer) mapArenaUnreserved(size uint64) error {
+	arena := &mappedArena{file: w.file}
+	if err := arena.mapFile(size); err != nil {
 		return err
 	}
 	w.arena = arena
@@ -474,6 +481,8 @@ func (w *Writer) objectAdded(offset, size uint64) error {
 	return w.ensureArenaSize(w.appendOffset)
 }
 
+// ensureArenaSize grows the arena to hold requiredSize. A failure changes
+// neither the file nor the writer.
 func (w *Writer) ensureArenaSize(requiredSize uint64) error {
 	oldSize := headerSize + w.header.arenaSize
 	if requiredSize <= oldSize {
@@ -491,7 +500,6 @@ func (w *Writer) ensureArenaSize(requiredSize uint64) error {
 	if err := checkArenaSize(newSize); err != nil {
 		return err
 	}
-	w.appendMutated = true
 	if w.arena != nil {
 		if err := w.arena.remap(newSize); err != nil {
 			return err

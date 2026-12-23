@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"os"
+	"syscall"
 )
 
 // VerifyIndex verifies an immutable journal's complete native index graph before
@@ -19,25 +21,59 @@ import (
 // this is an offline integrity check, not an indexed-query opening operation.
 // Cancellation is cooperative; opening a whole-file .zst and an individual
 // decompression or file operation cannot be interrupted by the context.
+//
+// A *VerificationError means that the content of the file is damaged. Every
+// other error means that the content could not be judged: the file could not
+// be opened or read, or it uses a format this version does not know.
 func VerifyIndex(ctx context.Context, path string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	r, err := openFileWithPolicy(path, DefaultReaderOptions().WithSnapshot(true), false, false)
+	// ReadAt returns a device error or a truncated file as an error. A mapping
+	// would raise SIGBUS instead.
+	opts := DefaultReaderOptions().WithSnapshot(true).WithAccessMode(ReaderAccessReadAt)
+	r, err := openFileWithPolicy(path, opts, false, false)
 	if err != nil {
-		return &VerificationError{Reason: fmt.Sprintf("journal index verification failed: %v", err)}
+		return indexVerificationError(err)
 	}
 	defer r.Close()
+	return verifyReaderIndex(ctx, r)
+}
+
+func verifyReaderIndex(ctx context.Context, r *Reader) error {
 	source := &indexVerifySource{reader: r, ctx: ctx}
 	strict := &indexGraphState{ctx: ctx, names: make(map[string]string), arrays: make(map[uint64]struct{}), payloads: make(map[[32]byte]indexPayloadIdentity)}
-	err = verifyObjectGraphMode(source, strict)
+	err := verifyObjectGraphMode(source, strict)
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
 	}
+	if err != nil && source.readErr != nil {
+		// The verifier's own message can hide the cause.
+		return source.readErr
+	}
+	if err != nil && (r.header.headerSize > headerSize || r.header.compatibleFlags&^knownCompatibleFlags != 0) {
+		// A newer format may have rules that this verifier does not know.
+		return fmt.Errorf("%w: %v", errUnsupportedJournal, err)
+	}
 	if err != nil {
-		return &VerificationError{Reason: fmt.Sprintf("journal index verification failed: %v", err)}
+		return indexVerificationError(err)
 	}
 	return ctx.Err()
+}
+
+func indexVerificationError(err error) error {
+	if systemError(err) || errors.Is(err, errUnsupportedJournal) {
+		return err
+	}
+	return &VerificationError{Reason: fmt.Sprintf("journal index verification failed: %v", err)}
+}
+
+// systemError reports that the operating system refused an operation, which
+// says nothing about the content of the journal.
+func systemError(err error) bool {
+	var pathErr *os.PathError
+	var errno syscall.Errno
+	return errors.As(err, &pathErr) || errors.As(err, &errno)
 }
 
 type indexPayloadIdentity struct {
