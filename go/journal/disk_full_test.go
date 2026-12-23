@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -76,11 +75,10 @@ func TestAppendSurvivesFullDiskAtEveryGrowth(t *testing.T) {
 			})
 
 			const entries = 40_000
-			random := rand.New(rand.NewPCG(1, 2))
 			for i := range entries {
 				fields := []Field{
 					StringField("SHARED", "value"),
-					StringField("UNIQUE", fmt.Sprintf("%016x%0480d", random.Uint64(), i)),
+					StringField("UNIQUE", fmt.Sprintf("%016x%0480d", uint64(i)*0x9e3779b97f4a7c15, i)),
 				}
 				entryOpts := EntryOptions{RealtimeUsec: 1_000_000 + uint64(i), MonotonicUsec: uint64(i + 1)}
 				size, offset := w.header.arenaSize, w.appendOffset

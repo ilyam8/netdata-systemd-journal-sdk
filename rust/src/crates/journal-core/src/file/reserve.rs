@@ -91,12 +91,12 @@ fn unsupported() -> io::Error {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn fallocate(file: &File, mode: libc::c_int, from: u64, to: u64) -> io::Result<()> {
+    let length = (to - from) as i64;
     loop {
         // SAFETY: fallocate takes no pointers, and the borrowed File keeps the
         // descriptor open for the call.
         // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-        let result =
-            unsafe { libc::fallocate64(file.as_raw_fd(), mode, from as i64, (to - from) as i64) };
+        let result = unsafe { libc::fallocate64(file.as_raw_fd(), mode, from as i64, length) };
         if result == 0 {
             return Ok(());
         }
