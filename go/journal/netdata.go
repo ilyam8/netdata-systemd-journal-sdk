@@ -1041,11 +1041,18 @@ func (f NetdataJournalFunction) exploreSelectedFile(file netdataSelectedJournalF
 	if !ok {
 		return false, nil
 	}
+	closed := false
+	defer func() {
+		if !closed { // a panic, such as a memory fault that the caller recovers
+			_ = reader.Close()
+		}
+	}()
 	fileQuery := request.fileQuery(totalFiles, reader.Header(), file.Order)
 	control := configureNetdataExplorerControl(request, file.Order, deadline, options, progress, pageWindow, samplingState, combined)
 	result, err := reader.exploreCursorRows(fileQuery, f.Config.ExplorerStrategy, control)
 	stopReason := control.StopReason()
 	closeErr := reader.Close()
+	closed = true
 	if err != nil {
 		combined.SkippedFiles++
 		combined.FileErrors = append(combined.FileErrors, fmt.Sprintf("%s: %v", file.Path, err))
@@ -2651,37 +2658,41 @@ func collectBootFirstRealtime(paths []string, readerOptions ReaderOptions, neede
 	if len(neededBootIDs) == 0 {
 		return out
 	}
-	bootField := []byte("_BOOT_ID")
 	for _, path := range paths {
-		reader, err := openFileWithOptions(path, readerOptions, false)
-		if err != nil {
-			continue
-		}
-		_ = reader.visitFieldDataObjects(bootField, func(_ uint64, header dataHeader, payload []byte) error {
-			field, bootID, ok := splitRawPayload(payload)
-			if !ok || !bytes.Equal(field, bootField) {
-				return nil
-			}
-			key := string(bootID)
-			if _, ok := neededBootIDs[key]; !ok {
-				return nil
-			}
-			entryOffset, ok, err := reader.firstDataEntryOffset(header)
-			if err != nil || !ok {
-				return err
-			}
-			entryHeader, err := reader.readEntryHeaderAt(entryOffset)
-			if err != nil {
-				return err
-			}
-			if existing, ok := out[key]; !ok || entryHeader.realtime < existing {
-				out[key] = entryHeader.realtime
-			}
-			return nil
-		})
-		_ = reader.Close()
+		addBootFirstRealtime(out, path, readerOptions, neededBootIDs)
 	}
 	return out
+}
+
+func addBootFirstRealtime(out map[string]uint64, path string, readerOptions ReaderOptions, neededBootIDs map[string]struct{}) {
+	reader, err := openFileWithOptions(path, readerOptions, false)
+	if err != nil {
+		return
+	}
+	defer reader.Close()
+	bootField := []byte("_BOOT_ID")
+	_ = reader.visitFieldDataObjects(bootField, func(_ uint64, header dataHeader, payload []byte) error {
+		field, bootID, ok := splitRawPayload(payload)
+		if !ok || !bytes.Equal(field, bootField) {
+			return nil
+		}
+		key := string(bootID)
+		if _, ok := neededBootIDs[key]; !ok {
+			return nil
+		}
+		entryOffset, ok, err := reader.firstDataEntryOffset(header)
+		if err != nil || !ok {
+			return err
+		}
+		entryHeader, err := reader.readEntryHeaderAt(entryOffset)
+		if err != nil {
+			return err
+		}
+		if existing, ok := out[key]; !ok || entryHeader.realtime < existing {
+			out[key] = entryHeader.realtime
+		}
+		return nil
+	})
 }
 
 func responseBootIDs(columnOrder []string, rows []netdataLocatedRow, facets map[string]map[string]uint64, histogram *ExplorerHistogram) map[string]struct{} {

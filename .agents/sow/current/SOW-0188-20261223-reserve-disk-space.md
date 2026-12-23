@@ -228,6 +228,9 @@ Failure handling:
 - `run_live_growth.py` asserted a physical size of 4 MiB at its "prepared" stage
   and already failed on the unchanged `v0.11.0` tree, because the writer reads
   every field before it changes the file. It now asserts the full step.
+- Go readers: opening a file and the Netdata query code close the file and its
+  mapping also when a panic passes through. A caller that recovers a memory
+  fault would otherwise keep the space of a deleted file on a full tmpfs.
 
 ## Validation
 
@@ -247,8 +250,9 @@ Acceptance criteria evidence:
   entries, 700 field names and 3 MiB values is identical for systemd, Go and Rust.
 - Readers: live feature matrix 18 of 18, live growth, lock, compact, compression,
   directory, mixed directory, verify and root retention parity pass.
-- Fault and error classes: `TestMemoryFault*`, the `VerifyIndex` and root
-  inventory tests.
+- Fault and error classes: `TestMemoryFault*`, `TestQueryClosesFilesAfterMemoryFault`
+  (one file stays open without the change), the `VerifyIndex` and root inventory
+  tests.
 - Append cost, 100,000 rows, best of 7: Go -0.3 to +3.2 percent in seven of
   eight workloads, about 50 to 100 ns per entry; the eighth was noisy (best +6.1,
   median -3.5 percent). Rust, best of 5: -2.2 to +0.1 percent.

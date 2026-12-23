@@ -347,3 +347,45 @@ func TestArchiveReleasesUnusedSpace(t *testing.T) {
 		t.Fatalf("%d bytes still have storage for %d used", got, used)
 	}
 }
+
+// A caller can recover the memory fault of a query. The file must not stay
+// mapped then: a tmpfs frees the space of a deleted file only after that.
+func TestQueryClosesFilesAfterMemoryFault(t *testing.T) {
+	defer debug.SetGCPercent(debug.SetGCPercent(-1)) // finalizers close files, too
+	path := createExplorerManyJournal(t, 20_000)
+	openFiles := func() int {
+		entries, err := os.ReadDir("/dev/fd")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(entries)
+	}
+
+	before := openFiles()
+	truncated := false
+	options := DefaultNetdataFunctionRunOptions()
+	options.CancellationCallback = func() bool {
+		if !truncated && openFiles() > before {
+			truncated = true
+			if err := os.Truncate(path, 0); err != nil {
+				t.Error(err)
+			}
+		}
+		return false
+	}
+	fault := func() (reason any) {
+		defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
+		defer func() { reason = recover() }()
+		_, _ = SystemdJournalPluginCompatibleNetdataFunction().RunDirectoryRequestJSONWithOptions(filepath.Dir(path), map[string]any{
+			"after":  float64(1_700_000_000),
+			"before": float64(1_800_000_000),
+		}, options)
+		return nil
+	}()
+	if _, ok := fault.(interface{ Addr() uintptr }); !truncated || !ok {
+		t.Fatalf("truncated = %v, panic = %v, want a memory fault", truncated, fault)
+	}
+	if after := openFiles(); after != before {
+		t.Fatalf("%d files are open after the query, want %d", after, before)
+	}
+}

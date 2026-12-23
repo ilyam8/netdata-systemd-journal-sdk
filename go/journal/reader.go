@@ -263,17 +263,21 @@ func openFileWithPolicy(path string, opts ReaderOptions, loadEntries, allowRecov
 		return nil, err
 	}
 
+	opened := false
+	defer func() {
+		if !opened { // also on a panic, such as a memory fault that the caller recovers
+			_ = accessor.close()
+			_ = closeJournalFile(f, cleanupPath)
+		}
+	}()
+
 	header, err := readHeaderFromAccessor(accessor)
 	if err != nil {
-		_ = accessor.close()
-		_ = closeJournalFile(f, cleanupPath)
 		return nil, err
 	}
 
 	const supportedReaderIncompatible = incompatibleKeyedHash | incompatibleCompressedZSTD | incompatibleCompressedXZ | incompatibleCompressedLZ4 | incompatibleCompact
 	if header.incompatibleFlags&^supportedReaderIncompatible != 0 {
-		_ = accessor.close()
-		_ = closeJournalFile(f, cleanupPath)
 		return nil, errUnsupportedJournal
 	}
 
@@ -291,11 +295,11 @@ func openFileWithPolicy(path string, opts ReaderOptions, loadEntries, allowRecov
 
 	if loadEntries {
 		if err := r.loadEntryArray(); err != nil {
-			_ = r.Close()
 			return nil, err
 		}
 	}
 
+	opened = true
 	return r, nil
 }
 
