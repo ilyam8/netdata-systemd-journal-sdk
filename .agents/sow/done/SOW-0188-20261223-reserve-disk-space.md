@@ -2,12 +2,12 @@
 
 ## Status
 
-Status: in-progress
+Status: completed
 
 `completed` is the successful terminal status. `done` is a directory name, not a status value. Do not use `Status: done` or `Status: complete`.
 
-Sub-state: implemented in Go and Rust on `sow-0188/reserve-disk-space`; the
-independent review is open.
+Sub-state: implemented in Go and Rust on `sow-0188/reserve-disk-space` and
+reviewed. Nothing is published.
 
 ## Requirements
 
@@ -286,11 +286,30 @@ Tests or equivalent validation:
 
 Real-use evidence:
 
-- Pending: Netdata's plugin on a full disk.
+- Netdata's `go.d.plugin`, built with this branch, with two journals and an
+  unrelated collector on full tmpfs, ext4 and Btrfs volumes: the process stays,
+  the other collector keeps its rate, both journals record again by themselves,
+  and every file is valid without sequence gaps. The build with `v0.11.0`
+  restarted 65 times on tmpfs and left 16 invalid files.
+- The same plugin restarted while the volume is full (Btrfs and tmpfs): both
+  journals record again when there is space.
+- `kill -9` at full write speed: 27 kills of the plugin and 180 in Netdata's
+  package test. The next writer always recorded.
 
 Reviewer findings:
 
-- Pending.
+- One independent read-only review of this branch and of the Netdata change that
+  uses it. It found no crash, no partial entry, no difference in the results of
+  `VerifyIndex` on another 387,594 changed files, and identical bytes from the
+  old and the new Go writer after 70,000 entries (regular, compact, sealed).
+- Near a growth step the file is one 8 MiB step larger for a few appends, because
+  the arena grows for the bound of the entry. Kept: the reservation needs it.
+  Recorded in the product scope.
+- It measured 2 to 3 percent for an append on macOS and 1 to 2 percent on Linux.
+- The two blocking findings were in the Netdata change and are fixed or decided
+  there.
+- After the review the text of `ErrWriterFailed` with its cause became one line,
+  because consumers log it. `errors.Is` works as before.
 
 Same-failure scan:
 
@@ -312,7 +331,7 @@ Artifact maintenance gate:
 - End-user/operator docs: `docs/Writer-APIs.md` (Full Disks),
   `docs/Indexed-Snapshots.md`, `docs/Go-API.md`, `docs/Rust-API.md`.
 - End-user/operator skills: none affected.
-- SOW lifecycle: in progress until the review is done.
+- SOW lifecycle: completed and moved to `done/`.
 - SOW-status.md: updated.
 
 Specs update:
@@ -334,23 +353,38 @@ End-user/operator skills update:
 
 Lessons:
 
-- Pending.
+- See Lessons Extracted.
 
 Follow-up mapping:
 
-- Pending.
+- See Followup.
 
 ## Outcome
 
-Pending.
+A full disk is an ordinary error for the Go and the Rust writer. The file stays
+valid, and the writer works again when there is space. Where a reservation is not
+enough (copy-on-write file systems, a failing disk), the Go writer returns
+`ErrWriterFailed` and the process goes on.
 
 ## Lessons Extracted
 
-Pending.
+- `fallocate` does not protect a mapped write on a copy-on-write file system.
+  Test Btrfs separately, also a writer that opens an existing file while the
+  volume is full: it fails with a fault, not with ENOSPC.
+- A verifier that a consumer runs at its start needs a memory budget, not only a
+  time budget.
 
 ## Followup
 
-None yet.
+- Not part of this SOW, waiting for a user decision that is requested with the
+  pull request: a rename before every deletion (Windows Server 2016 keeps the
+  name of a deleted file while it is in use), and long paths on Windows with the
+  path in the error.
+- Rust has no fault protection and keeps the memory use of its verifier: accepted
+  by user decision for this SOW. No Rust consumer verifies large files at start.
+- `go vet` for 32-bit targets rejects `header_append_target_test.go`, with and
+  without this change. The package itself builds there. Report with the pull
+  request.
 
 ## Regression Log
 

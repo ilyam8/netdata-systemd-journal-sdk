@@ -60,9 +60,7 @@ order; the user may reorder it.
 
 ## Current
 
-- SOW-0188 - Reserve Disk Space Before A Writer Changes A File: in progress,
-  2026-12-23. A full disk becomes an ordinary error in both writers instead of
-  SIGBUS; Go also survives a fault that reservation cannot prevent.
+None.
 
 ## Pending
 
@@ -110,6 +108,12 @@ order; the user may reorder it.
   Needs a fix-choice decision at activation.
 
 ## Recently Closed Or Completed
+
+- SOW-0188 - Reserve Disk Space Before A Writer Changes A File: completed
+  2026-12-23. A full disk is an ordinary error in both writers instead of SIGBUS;
+  Go also survives a fault that reservation cannot prevent, and its strict index
+  verification needs far less memory. Two related Windows items wait for a user
+  decision.
 
 - SOW-0163 - v0.11.0 Release Preparation: completed 2026-12-10 in the release
   PR. Bumps Rust metadata and install examples to `0.11.0`, replaces

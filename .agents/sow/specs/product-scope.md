@@ -758,7 +758,9 @@ Current shared high-level directory writer API slice:
   of an existing file opened for append. A full disk MUST be an ordinary I/O
   error that leaves the file and the writer as they were; it MUST NOT poison the
   writer. The declared arena MUST NOT exceed the allocated file. Entry arrays
-  that cannot get storage for the doubled size shrink to 4 slots. A new file that
+  that cannot get storage for the doubled size shrink to 4 slots. The arena grows
+  for the bound, not for the exact objects, so it can grow a few appends earlier
+  than in systemd, and a file closed there is one 8 MiB step larger. A new file that
   cannot be initialized is removed; Log then applies retention and retries once.
   A rotation without a successor emits `Archived` with the rotation reason.
   Archiving releases the unused end of the allocation (Linux, best effort) and

@@ -154,7 +154,7 @@ func (w *Writer) writable() error {
 
 func (w *Writer) fail(err error) error {
 	if err != nil && w.failure == nil {
-		w.failure = errors.Join(ErrWriterFailed, err)
+		w.failure = fmt.Errorf("%w: %w", ErrWriterFailed, err)
 	}
 	return w.failure
 }
