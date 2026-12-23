@@ -231,6 +231,11 @@ Failure handling:
 - Go readers: opening a file and the Netdata query code close the file and its
   mapping also when a panic passes through. A caller that recovers a memory
   fault would otherwise keep the space of a deleted file on a full tmpfs.
+- Go `VerifyIndex` keeps bit sets instead of a map of every object. A consumer
+  verifies the active file when it starts after an unclean exit. For a 200 MB
+  file that took 882 MB of heap, enough for a small host to kill the process
+  again. It now takes 49 MB. Rules and results are the same. The Rust verifier is
+  unchanged: no caller verifies large files at its start.
 
 ## Validation
 
@@ -253,6 +258,14 @@ Acceptance criteria evidence:
 - Fault and error classes: `TestMemoryFault*`, `TestQueryClosesFilesAfterMemoryFault`
   (one file stays open without the change), the `VerifyIndex` and root inventory
   tests.
+- `VerifyIndex` memory: peak heap 882 MB before and 49 MB after for 200 MB with
+  416,000 entries; 1.7 s before and 1.1 s after. The test
+  `TestVerifyIndexMemoryIsSmallerThanTheFile` fails with the previous code
+  (55 MB for a 12 MB file).
+- The previous and the new Go verifier gave the same class of result for 271,454
+  changed files (`VerifyIndex`, 217,403 damaged) and 155,508 (`VerifyFile`,
+  119,937 damaged). The changes hit header fields, hash buckets, links, counts and
+  array items of regular, compact, compressed, one-entry and empty journals.
 - Append cost, 100,000 rows, best of 7: Go -0.3 to +3.2 percent in seven of
   eight workloads, about 50 to 100 ns per entry; the eighth was noisy (best +6.1,
   median -3.5 percent). Rust, best of 5: -2.2 to +0.1 percent.

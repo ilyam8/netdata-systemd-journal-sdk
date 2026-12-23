@@ -89,20 +89,42 @@ func verifySourceHasHeaderField(source verifyByteSource, headerSize uint64, end 
 	return headerSize >= uint64(end) && source.Len() >= uint64(end)
 }
 
-// indexVerifySource amortizes scalar parsing without retaining the whole file.
-// A refill allocates a new window so previously returned payload slices remain
-// valid until their caller finishes hashing them.
+// indexVerifySource reads the file without retaining it: the object walk
+// through one window, and the later lookups, which jump through the file,
+// through a cache of pages. It bypasses the reader's windows, whose copies are
+// larger than everything else that strict verification holds.
 type indexVerifySource struct {
 	reader *Reader
 	ctx    context.Context
 	base   uint64
 	window []byte
+	pages  []indexVerifyPage
 	// readErr is the first error of the operating system.
 	readErr error
 }
 
+type indexVerifyPage struct {
+	number uint64 // plus one, so that zero means an empty slot
+	data   []byte
+}
+
+const (
+	indexVerifyWindowSize = 256 * 1024
+	indexVerifyPageSize   = 4096
+	indexVerifyPages      = 1024
+	indexVerifyScalarSize = 16 // the largest value that callers decode at once
+)
+
 func (s *indexVerifySource) Len() uint64 { return s.reader.fileSize }
 
+// startLookups ends the walk. From now on only slices of scalars share memory.
+func (s *indexVerifySource) startLookups() {
+	s.window = nil
+	s.pages = make([]indexVerifyPage, indexVerifyPages)
+}
+
+// Slice returns bytes that stay valid during the walk. Later a scalar is valid
+// only until the next call.
 func (s *indexVerifySource) Slice(offset, size uint64) ([]byte, error) {
 	if err := s.ctx.Err(); err != nil {
 		return nil, err
@@ -114,27 +136,59 @@ func (s *indexVerifySource) Slice(offset, size uint64) ([]byte, error) {
 	if offset >= s.base && end-s.base <= uint64(len(s.window)) {
 		return s.window[offset-s.base : end-s.base], nil
 	}
-	const windowSize = 256 * 1024
-	base := offset - offset%windowSize
-	length := minUint64(windowSize, s.Len()-base)
+	if s.pages != nil {
+		if within := offset % indexVerifyPageSize; size <= indexVerifyScalarSize && within+size <= indexVerifyPageSize {
+			page, err := s.page(offset / indexVerifyPageSize)
+			if err != nil {
+				return nil, err
+			}
+			return page[within : within+size], nil
+		}
+		return s.read(nil, offset, size)
+	}
+	base := offset - offset%indexVerifyWindowSize
+	length := minUint64(indexVerifyWindowSize, s.Len()-base)
 	if end-base > length {
 		// Unusually large objects get their own read, leaving the scalar window in
 		// place for their headers. This avoids copying the same large payload twice.
-		data, err := (readerVerifySource{reader: s.reader}).Slice(offset, size)
-		s.noteReadError(err)
-		return data, err
+		return s.read(nil, offset, size)
 	}
-	window := make([]byte, int(length))
-	if err := s.reader.readAt(window, base); err != nil {
-		s.noteReadError(err)
+	window, err := s.read(nil, base, length)
+	if err != nil {
 		return nil, err
 	}
 	s.base, s.window = base, window
 	return window[offset-base : end-base], nil
 }
 
-func (s *indexVerifySource) noteReadError(err error) {
-	if s.readErr == nil && systemError(err) {
-		s.readErr = err
+func (s *indexVerifySource) page(number uint64) ([]byte, error) {
+	page := &s.pages[number%indexVerifyPages]
+	if page.number != number+1 {
+		page.number = 0
+		base := number * indexVerifyPageSize
+		data, err := s.read(page.data, base, minUint64(indexVerifyPageSize, s.Len()-base))
+		if err != nil {
+			return nil, err
+		}
+		page.number, page.data = number+1, data
 	}
+	return page.data, nil
+}
+
+// read fills buf, or a new buffer if buf is too small.
+func (s *indexVerifySource) read(buf []byte, offset, size uint64) ([]byte, error) {
+	if size > uint64(int(^uint(0)>>1)) {
+		return nil, fmt.Errorf("verification read exceeds platform bounds")
+	}
+	if uint64(cap(buf)) < size {
+		buf = make([]byte, size)
+	}
+	buf = buf[:size]
+	if err := readFileAtFull(s.reader.file, buf, offset); err != nil {
+		if s.readErr == nil && systemError(err) {
+			s.readErr = err
+		}
+		return nil, err
+	}
+	return buf, nil
 }
