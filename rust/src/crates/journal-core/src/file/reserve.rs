@@ -16,7 +16,7 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 
 #[cfg(unix)]
-const ZERO_FILL_CHUNK: usize = 256 * 1024;
+const RESERVATION_CHUNK: usize = 256 * 1024;
 
 #[cfg(test)]
 thread_local! {
@@ -40,7 +40,7 @@ pub(super) fn reserve_file_space(file: &File, from: u64, to: u64) -> io::Result<
     if from < size {
         let end = to.min(size);
         match allocate_existing_range(file, from, end) {
-            Err(error) if allocation_unsupported(&error) => fill_holes(file, from, end)?,
+            Err(error) if allocation_unsupported(&error) => back_existing_range(file, from, end)?,
             result => result?,
         }
     }
@@ -184,77 +184,24 @@ fn allocate_new_range(_file: &File, _from: u64, _to: u64) -> io::Result<()> {
     Err(unsupported())
 }
 
-#[cfg(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "freebsd",
-    target_os = "macos",
-    target_os = "ios"
-))]
-fn seek_for(file: &File, offset: u64, whence: libc::c_int) -> io::Result<u64> {
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    use libc::lseek;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    use libc::lseek64 as lseek;
-
-    // SAFETY: lseek takes no pointers, and the borrowed File keeps the
-    // descriptor open. Unix journal I/O is positional, so the file position is
-    // not used elsewhere.
-    // nosemgrep: rust.lang.security.unsafe-usage.unsafe-usage
-    let position = unsafe { lseek(file.as_raw_fd(), offset as i64, whence) };
-    if position < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(position as u64)
-}
-
-/// Writes zeros where the file has no storage. A file system that cannot report
-/// holes describes the whole range as data and is left alone.
-#[cfg(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "freebsd",
-    target_os = "macos",
-    target_os = "ios"
-))]
-fn fill_holes(file: &File, mut from: u64, to: u64) -> io::Result<()> {
+/// A file system may report the whole file as data even when it has holes.
+/// Under the single-writer contract we can back every block before mapping
+/// by writing its original contents, including zeros read from holes.
+#[cfg(unix)]
+fn back_existing_range(file: &File, mut from: u64, to: u64) -> io::Result<()> {
+    let mut buffer = vec![0u8; (to - from).min(RESERVATION_CHUNK as u64) as usize];
     while from < to {
-        let hole = match seek_for(file, from, libc::SEEK_HOLE) {
-            Err(error) if allocation_unsupported(&error) => return Ok(()),
-            result => result?,
-        };
-        if hole >= to {
-            return Ok(());
-        }
-        let end = match seek_for(file, hole, libc::SEEK_DATA) {
-            Ok(data) => data.min(to),
-            // No data follows the hole.
-            Err(error) if error.raw_os_error() == Some(libc::ENXIO) => to,
-            Err(error) => return Err(error),
-        };
-        write_zeros(file, hole, end)?;
-        from = end;
+        let length = (buffer.len() as u64).min(to - from) as usize;
+        file.read_exact_at(&mut buffer[..length], from)?;
+        file.write_all_at(&buffer[..length], from)?;
+        from += length as u64;
     }
-    Ok(())
-}
-
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "freebsd",
-        target_os = "macos",
-        target_os = "ios"
-    ))
-))]
-fn fill_holes(_file: &File, _from: u64, _to: u64) -> io::Result<()> {
     Ok(())
 }
 
 #[cfg(unix)]
 fn write_zeros(file: &File, mut from: u64, to: u64) -> io::Result<()> {
-    let zeros = vec![0u8; ZERO_FILL_CHUNK.min((to - from) as usize)];
+    let zeros = vec![0u8; (to - from).min(RESERVATION_CHUNK as u64) as usize];
     while from < to {
         let length = (zeros.len() as u64).min(to - from);
         file.write_all_at(&zeros[..length as usize], from)?;
@@ -321,10 +268,24 @@ mod tests {
     }
 
     #[test]
-    fn zero_filling_replaces_preallocation() {
+    fn existing_range_fallback_requires_complete_io() {
+        let data = vec![0x5a; RESERVATION_CHUNK + 23];
+        let size = data.len() as u64;
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let file = temp.as_file();
+        file.write_all_at(&data, 0).unwrap();
+        let read_only = File::open(temp.path()).unwrap();
+        assert!(back_existing_range(&read_only, 3, size - 2).is_err());
+        assert!(back_existing_range(file, 3, size + 1).is_err());
+        back_existing_range(file, 3, size - 2).unwrap();
+        assert_data(file, &[(0, &data)], size);
+    }
+
+    #[test]
+    fn fallback_backs_sparse_file_and_growth() {
         let data: &[(u64, &[u8])] = &[(0, b"head"), (MIB, b"middle")];
         let file = file_with(data, 3 * MIB);
-        fill_holes(&file, 0, 3 * MIB).unwrap();
+        back_existing_range(&file, 0, 3 * MIB).unwrap();
         write_zeros(&file, 3 * MIB, 5 * MIB).unwrap();
         assert!(allocated(&file) >= 5 * MIB, "{}", allocated(&file));
         assert_data(&file, data, 5 * MIB);

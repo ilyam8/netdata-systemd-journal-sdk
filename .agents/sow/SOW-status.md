@@ -110,10 +110,11 @@ None.
 ## Recently Closed Or Completed
 
 - SOW-0188 - Reserve Disk Space Before A Writer Changes A File: completed
-  2026-12-23. A full disk is an ordinary error in both writers instead of SIGBUS;
-  Go also survives a fault that reservation cannot prevent, and its strict index
-  verification needs far less memory. Two related Windows items wait for a user
-  decision.
+  2026-12-23. Both writers reserve storage before publication. Go also
+  survives a mapped fault and uses less heap for strict verification.
+  Pre-merge corrections cover array sizing, existing sparse files, rotation
+  event order and Rust field prevalidation. Two related Windows items wait
+  for a user decision.
 
 - SOW-0163 - v0.11.0 Release Preparation: completed 2026-12-10 in the release
   PR. Bumps Rust metadata and install examples to `0.11.0`, replaces

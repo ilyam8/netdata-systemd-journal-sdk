@@ -6,12 +6,6 @@ import (
 	"unsafe"
 )
 
-const (
-	canSeekHoles = true
-	seekHole     = 3
-	seekData     = 4
-)
-
 // F_PREALLOCATE only adds storage after the end of the file.
 func allocateExistingRange(*os.File, uint64, uint64) error { return syscall.ENOTSUP }
 

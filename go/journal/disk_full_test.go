@@ -127,7 +127,7 @@ func TestAppendUsesRemainingSpaceOnFullDisk(t *testing.T) {
 			replaceReserveSpace(t, func() bool { return full })
 
 			appendOne := func(i int) error {
-				return w.Append([]Field{StringField("SHARED", "value")}, EntryOptions{RealtimeUsec: 1_000_000 + uint64(i), MonotonicUsec: uint64(i + 1)})
+				return w.Append([]Field{StringField("SHARED", "value"), StringField("SECOND", "value")}, EntryOptions{RealtimeUsec: 1_000_000 + uint64(i), MonotonicUsec: uint64(i + 1)})
 			}
 			stored := 0
 			for ; ; stored++ {
@@ -379,4 +379,173 @@ func TestLogOnRealFullFileSystem(t *testing.T) {
 		t.Fatalf("inventory = %+v, want one file with %d entries", inventory, stored)
 	}
 	requireIndexedEntries(t, inventory.Files[0].Path, stored)
+}
+
+func TestArrayGrowthKeepsHistoryWithinBudget(t *testing.T) {
+	const mib = 1 << 20
+	for _, compact := range []bool{false, true} {
+		t.Run(fmt.Sprintf("compact=%v", compact), func(t *testing.T) {
+			opts := testOptions()
+			opts.Compact = compact
+			l, dir := newTestLog(t, LogConfig{
+				Options: opts, Source: "system", StrictSystemdNaming: true, RootRetention: true,
+				RotationPolicy:  RotationPolicy{}.WithMaxFileSize(28 * mib),
+				RetentionPolicy: RetentionPolicy{}.WithMaxBytes(32 * mib),
+			})
+			for i := 1; i <= 6; i++ {
+				// The global array grows on row five and both DATA arrays on row six.
+				size := 20
+				if i == 5 {
+					size = 20 * mib
+				}
+				fields := []Field{
+					StringField("ONE", "same"), StringField("TWO", "same"),
+					{Name: "MESSAGE", Value: bytes.Repeat([]byte{byte('a' + i)}, size)},
+				}
+				if err := l.Append(fields, testEntryOptions(uint64(i))); err != nil {
+					t.Fatal(err)
+				}
+				if i >= 5 {
+					info, err := os.Stat(l.ActivePath())
+					if err != nil {
+						t.Fatal(err)
+					}
+					if info.Size() != 24*mib {
+						t.Errorf("row %d: size = %d, want 24 MiB", i, info.Size())
+					}
+				}
+			}
+			if err := l.Close(); err != nil {
+				t.Fatal(err)
+			}
+			files := journalFiles(t, dir)
+			if len(files) != 1 {
+				t.Fatalf("history after close: %v", files)
+			}
+			requireIndexedEntries(t, files[0], 6)
+		})
+	}
+}
+
+func TestRotationReportsArchiveBeforeRetryRetention(t *testing.T) {
+	for _, mode := range []struct{ strict, root bool }{{false, false}, {true, false}, {true, true}} {
+		for _, failures := range []int{1, 2} {
+			t.Run(fmt.Sprintf("strict=%v/root=%v/refusals=%d", mode.strict, mode.root, failures), func(t *testing.T) {
+				var seen []LogLifecycleEvent
+				l, _ := newTestLog(t, LogConfig{
+					Options: testOptions(), Source: "system", StrictSystemdNaming: mode.strict, RootRetention: mode.root,
+					RotationPolicy:  RotationPolicy{}.WithMaxEntries(1),
+					RetentionPolicy: RetentionPolicy{}.WithMaxAge(time.Hour),
+					Lifecycle: LogLifecycleObserverFunc(func(e LogLifecycleEvent) {
+						if e.ArchivedPath != "" {
+							if _, err := os.Stat(e.ArchivedPath); err != nil {
+								t.Errorf("archive at notification: %v", err)
+							}
+						}
+						seen = append(seen, e)
+					}),
+				})
+				defer l.CloseWithoutRetention()
+				expired := uint64(time.Now().Add(-2 * time.Hour).UnixMicro())
+				if err := l.AppendRaw([][]byte{[]byte("MESSAGE=first")}, EntryOptions{RealtimeUsec: expired, MonotonicUsec: 1}); err != nil {
+					t.Fatal(err)
+				}
+				seen = nil
+				attempts := 0
+				replaceReserveSpace(t, func() bool { attempts++; return attempts <= failures })
+				err := l.AppendRaw([][]byte{[]byte("MESSAGE=next")}, EntryOptions{RealtimeUsec: uint64(time.Now().UnixMicro()), MonotonicUsec: 2})
+				if failures == 2 {
+					requireDiskFull(t, err)
+					if l.ActivePath() != "" || len(seen) != 2 {
+						t.Fatalf("active=%q events=%+v", l.ActivePath(), seen)
+					}
+				} else {
+					if err != nil {
+						t.Fatal(err)
+					}
+					if len(seen) != 3 || seen[2].Type != LogLifecycleCreated || seen[2].Reason != LogLifecycleReasonRotation || seen[2].ActivePath != l.ActivePath() {
+						t.Fatalf("retry events=%+v", seen)
+					}
+					requireIndexedEntries(t, l.ActivePath(), 1)
+				}
+				if attempts != 2 || seen[0].Type != LogLifecycleArchived || seen[0].Reason != LogLifecycleReasonRotation || seen[0].ActivePath != "" ||
+					seen[1].Type != LogLifecycleDeleted || len(seen[1].DeletedPaths) != 1 || seen[1].DeletedPaths[0] != seen[0].ArchivedPath {
+					t.Fatalf("attempts=%d events=%+v", attempts, seen)
+				}
+			})
+		}
+	}
+}
+
+func TestRotationPreservesUncertainSuccessor(t *testing.T) {
+	var seen []LogLifecycleEvent
+	l, _ := newTestLog(t, LogConfig{
+		Options: testOptions(), Source: "system", StrictSystemdNaming: true,
+		RotationPolicy:  RotationPolicy{}.WithMaxEntries(1),
+		RetentionPolicy: RetentionPolicy{}.WithMaxAge(time.Hour),
+		Lifecycle:       LogLifecycleObserverFunc(func(e LogLifecycleEvent) { seen = append(seen, e) }),
+	})
+	entry := []Field{StringField("MESSAGE", "entry")}
+	if err := l.Append(entry, testEntryOptions(1)); err != nil {
+		t.Fatal(err)
+	}
+	path := l.ActivePath()
+	seen = nil
+	oldRemove := removeJournalFile
+	t.Cleanup(func() { removeJournalFile = oldRemove })
+	removeJournalFile = func(string) error { return errors.New("remove failure") }
+	attempts := 0
+	replaceReserveSpace(t, func() bool { attempts++; return true })
+	if err := l.Append(entry, testEntryOptions(2)); !errors.Is(err, ErrWriterFailed) {
+		t.Fatalf("rotation: %v", err)
+	}
+	if attempts != 1 || len(seen) != 1 || seen[0].Type != LogLifecycleArchived || l.ActivePath() != path {
+		t.Fatalf("attempts=%d events=%+v active=%q", attempts, seen, l.ActivePath())
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal(err)
+	}
+	requireIndexedEntries(t, seen[0].ArchivedPath, 1)
+	if err := l.Close(); !errors.Is(err, ErrWriterFailed) {
+		t.Fatalf("close: %v", err)
+	}
+}
+
+func TestRotationCleanupFailureLeavesNoTentativePath(t *testing.T) {
+	var seen []LogLifecycleEvent
+	l, _ := newTestLog(t, LogConfig{
+		Options: testOptions(), Source: "system", StrictSystemdNaming: true,
+		RotationPolicy:  RotationPolicy{}.WithMaxEntries(1),
+		RetentionPolicy: RetentionPolicy{}.WithMaxAge(time.Hour),
+		Lifecycle:       LogLifecycleObserverFunc(func(e LogLifecycleEvent) { seen = append(seen, e) }),
+	})
+	defer l.CloseWithoutRetention()
+	entry := []Field{StringField("MESSAGE", "entry")}
+	if err := l.Append(entry, testEntryOptions(1)); err != nil {
+		t.Fatal(err)
+	}
+	seen = nil
+	cleanupErr := errors.New("cannot sync directory after deletion")
+	oldSync := syncJournalDirectory
+	t.Cleanup(func() { syncJournalDirectory = oldSync })
+	fail := true
+	replaceReserveSpace(t, func() bool { return fail })
+	syncJournalDirectory = func(path string) error {
+		if path == l.machineDir && fail {
+			return cleanupErr
+		}
+		return oldSync(path)
+	}
+	if err := l.Append(entry, testEntryOptions(2)); !errors.Is(err, cleanupErr) || l.ActivePath() != "" {
+		t.Fatalf("cleanup: %v active=%q", err, l.ActivePath())
+	}
+	if len(seen) != 2 || seen[0].Type != LogLifecycleArchived || seen[1].Type != LogLifecycleDeleted ||
+		len(seen[1].DeletedPaths) != 1 || seen[1].DeletedPaths[0] != seen[0].ArchivedPath {
+		t.Fatalf("cleanup events=%+v", seen)
+	}
+	fail = false
+	if err := l.Append(entry, testEntryOptions(2)); err != nil {
+		t.Fatal(err)
+	}
+	requireIndexedEntries(t, l.ActivePath(), 1)
 }

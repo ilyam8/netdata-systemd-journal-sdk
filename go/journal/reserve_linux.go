@@ -7,10 +7,6 @@ import (
 )
 
 const (
-	canSeekHoles = true
-	seekData     = 3
-	seekHole     = 4
-
 	fallocKeepSize  = 0x1
 	fallocPunchHole = 0x2
 )

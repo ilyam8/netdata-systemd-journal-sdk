@@ -97,8 +97,9 @@ pub enum LogLifecycleEvent {
         active: repository::File,
         reason: LogLifecycleReason,
     },
-    /// Finalizes a file without a successor: by root retention, or by a
-    /// rotation that could not create the next file.
+    /// Reports a file finalized without a successor. If rotation retries
+    /// creation, Archived precedes retention and a successful retry reports
+    /// Created with the rotation reason.
     Archived {
         archived: repository::File,
         reason: LogLifecycleReason,
@@ -968,23 +969,6 @@ impl Log {
         )
     }
 
-    fn create_next_file(
-        &mut self,
-        head_realtime: u64,
-        options: JournalFileOptions,
-    ) -> Result<ActiveFile> {
-        match self.try_create_file(head_realtime, options.clone()) {
-            Err(_) if !self.poisoned => {
-                // Retention normally runs once the new file exists. On a full
-                // disk it has to run first: it may free the space that the file
-                // needs.
-                self.apply_retention(None)?;
-                self.try_create_file(head_realtime, options)
-            }
-            result => result,
-        }
-    }
-
     /// Leaves the log poisoned only when a failed attempt left its file behind:
     /// another attempt would truncate it.
     fn try_create_file(
@@ -1053,27 +1037,29 @@ impl Log {
         }
         self.poisoned = true;
         self.prepare_initial_rotation()?;
-        let (archived, options) = match self.active_file.take() {
+        let (mut archived, options) = match self.active_file.take() {
             Some(old_file) => {
                 let (archived, options) = self.archive_outgoing_file(old_file)?;
                 (Some(archived), options)
             }
             None => (None, self.new_file_options()),
         };
-        let new_file = match self.create_next_file(head_realtime, options) {
+        let new_file = match self.try_create_file(head_realtime, options.clone()) {
             Ok(new_file) => new_file,
             Err(error) => {
-                if let Some(archived) = archived
-                    && !self.poisoned
-                {
-                    // The next write creates the successor, so this file gets
-                    // its own event.
+                // Report the outgoing archive before retention can remove it.
+                // A retry then creates a file with no pending archive.
+                if let Some(archived) = archived.take() {
                     self.emit_lifecycle_event(&LogLifecycleEvent::Archived {
                         archived,
                         reason: LogLifecycleReason::Rotation,
                     });
                 }
-                return Err(error);
+                if self.poisoned {
+                    return Err(error);
+                }
+                self.apply_retention(None)?;
+                self.try_create_file(head_realtime, options)?
             }
         };
         let active = new_file.repository_file.clone();
@@ -1619,22 +1605,23 @@ mod poison_tests {
                 log.prepare_append_for_realtime(1_000_000).unwrap();
                 let path = log.active_path().unwrap().to_path_buf();
                 let active = log.active_file.as_mut().unwrap();
-                // A real partial mutation: first DATA is linked, then the next
-                // streamed field fails validation before ENTRY publication.
+                // A bad index is discovered only after DATA and ENTRY have been
+                // written. Validation failures now precede every mutation.
+                active.journal_file.journal_header_mut().entry_array_offset =
+                    std::num::NonZeroU64::new(8);
                 assert!(
                     active
                         .write_entry_fields(
-                            [
-                                EntryField::raw(b"MESSAGE=partial"),
-                                EntryField::raw(b"invalid")
-                            ],
+                            [EntryField::raw(b"MESSAGE=partial")],
                             1_000_000,
                             1,
                             EntryWriteOptions::default()
                         )
                         .is_err()
                 );
-                assert_eq!(active.journal_file.journal_header_ref().n_entries, 0);
+                let header = active.journal_file.journal_header_ref();
+                assert_eq!(header.n_data, 1);
+                assert_eq!(header.n_entries, 0);
                 assert!(log.is_poisoned());
                 let before = std::fs::read(&path).unwrap();
                 assert!(log.sync().is_err());

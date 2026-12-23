@@ -93,7 +93,7 @@ func TestWritableFilesHaveStorage(t *testing.T) {
 	requireIndexedEntries(t, sparse, 3)
 }
 
-func TestFillHolesKeepsContent(t *testing.T) {
+func TestExistingRangeFallbackBacksSparseFile(t *testing.T) {
 	fixture := verifyIndexFixture(t, 3, false)
 	sparse := filepath.Join(t.TempDir(), "sparse.journal")
 	sparseCopy(t, fixture, sparse)
@@ -107,7 +107,7 @@ func TestFillHolesKeepsContent(t *testing.T) {
 		t.Fatal(err)
 	}
 	size := uint64(info.Size())
-	if err := fillHoles(f, 0, size); err != nil {
+	if err := backExistingRange(f, 0, size); err != nil {
 		t.Fatal(err)
 	}
 	requireAllocated(t, sparse)
@@ -387,5 +387,36 @@ func TestQueryClosesFilesAfterMemoryFault(t *testing.T) {
 	}
 	if after := openFiles(); after != before {
 		t.Fatalf("%d files are open after the query, want %d", after, before)
+	}
+}
+
+func TestExistingRangeFallbackRequiresCompleteIO(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "existing")
+	data := bytes.Repeat([]byte("existing"), reservationChunk/8+3)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ro, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	// A file system can describe even a sparse file as entirely data.
+	if err := backExistingRange(ro, 3, uint64(len(data)-2)); err == nil {
+		t.Error("fallback on a read-only descriptor succeeded")
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := backExistingRange(f, 3, uint64(len(data)+1)); err == nil {
+		t.Error("short read succeeded")
+	}
+	if err := backExistingRange(f, 3, uint64(len(data)-2)); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(readFileForTest(t, path), data) {
+		t.Fatal("fallback changed existing bytes or length")
 	}
 }

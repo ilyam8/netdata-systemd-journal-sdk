@@ -26,7 +26,7 @@ It handles:
 - rotation by entry count, file size, or file duration;
 - retention by file count, byte envelope, or age;
 - retention on open and on demand;
-- lifecycle events for created, rotated, and retained-deleted files.
+- lifecycle events for created, archived, rotated, and retained-deleted files.
 
 Directory writers store files below `<directory>/<machine-id>/`. They are
 single-writer objects; callers must serialize method calls on one instance.
@@ -123,20 +123,33 @@ provide, and the kernel ended the process with SIGBUS.
   space again.
 - A new file that cannot get its first allocation is removed again. The
   directory writer then applies its retention and tries once more, because its
-  own old files may hold the space. When a rotation still cannot create the next
-  file, the finished file stays archived, the lifecycle event is `Archived`
-  instead of `Rotated`, and a later append creates the next file.
-- Opening an existing file for append first gives storage to the blocks that do
-  not have it. When that fails, the file is unchanged.
+  own old files may hold the space. A rotation that succeeds immediately
+  reports `Rotated`. If the first attempt fails, the writer reports `Archived`
+  before retention can delete that archive. A successful retry reports
+  `Created`. Both events carry the rotation reason. If the retry also fails
+  safely, a later append can create the next file.
+- If a failed initialization leaves an uncertain file behind, the writer stops.
+  It reports any completed archive and skips further cleanup and retries.
+- Opening an existing file for append reserves storage before mapping it.
+  A reservation failure preserves file contents and length. It may change
+  timestamps or allocate some of the missing blocks.
 
-An active file therefore occupies its whole size, which grows in 8 MiB steps.
-Archiving it on Linux returns the unused end of that allocation to the file
-system; the file keeps its size and its bytes.
+The arena grows in 8 MiB steps. The initial estimate uses uncompressed field
+sizes and assumes new objects. Repeated or compressible fields can therefore
+reserve several extra steps. When an index array grows, the writer counts
+only the new array and the links still to be written. On Linux, archiving a
+newly created file tries to return unused blocks while preserving its length
+and bytes.
 
-Space is reserved with `fallocate` on Linux, `F_PREALLOCATE` on macOS and
-`posix_fallocate` on FreeBSD. Other Unix systems, and file systems without
-preallocation, get zeros written to the new range. On Windows, setting the size
-of a file already allocates it.
+Linux uses `fallocate`, FreeBSD uses `posix_fallocate`, and macOS uses
+`F_PREALLOCATE` for new space. Where native reservation is unavailable, the
+Unix writer fills new space with zeros. For existing space it reads each
+chunk and writes the same bytes back, including zeros from holes. This
+requires a full read and write on append-open on macOS and other systems
+without native reservation for existing files. In a local macOS check,
+opening a 24 MiB journal averaged about 4 ms with the fallback, up from
+0.12 ms with hole probing. This cost applies at reopen. On Windows,
+extending the file allocates the space.
 
 Reserved space is not a guarantee on copy-on-write file systems such as Btrfs
 and ZFS: they need new blocks to rewrite old ones, so a full disk can still
@@ -208,6 +221,11 @@ avoidable work.
 | `JOURNALD` | `FieldNamePolicy::Journald` | `FieldNamePolicyJournald` | trusted journald-like producer | intended friendly |
 | `RAW` | `FieldNamePolicy::Raw` | `FieldNamePolicyRaw` | file-format-level tools and tests | not guaranteed |
 | `JOURNAL-APP` | `FieldNamePolicy::JournalApp` | `FieldNamePolicyJournalApp` | untrusted app input under journald rules | intended friendly |
+
+Both writers apply field policy before reserving space or advancing seals.
+A raw item needs a nonempty key followed by an equals sign in every mode.
+JOURNAL-APP drops invalid or protected names and rejects an entry with no
+accepted fields. Dropped fields consume no reservation.
 
 Producer-specific remapping does not belong in the SDK. Transform fields before
 calling the writer.

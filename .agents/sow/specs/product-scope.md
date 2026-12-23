@@ -643,7 +643,7 @@ Current Go writer feature slice:
   its path accessors return absolute paths, while an absolute directory is used
   exactly as given; Go keeps it as given, so the OS
   resolves it against the working directory at each file operation;
-- high-level Go lifecycle callbacks report created, rotated, and
+- high-level Go lifecycle callbacks report created, archived, rotated, and
   retention-deleted journal paths; artifact-size callbacks include
   consumer-owned sidecar bytes in size-based retention decisions;
 - high-level Go `EntryOptions.SourceRealtimeUsec` injects
@@ -753,23 +753,34 @@ Current shared high-level directory writer API slice:
   `2^32 - 1`. Log rotates once on this error when the active file holds
   entries and retries the same entry; otherwise it returns the error with its
   clocks unchanged.
-- Rust and Go writers reserve the storage of a whole entry, by the bound above,
-  before the entry mutates the file, and reserve the storage of a new file and
-  of an existing file opened for append. A full disk MUST be an ordinary I/O
-  error that leaves the file and the writer as they were; it MUST NOT poison the
-  writer. The declared arena MUST NOT exceed the allocated file. Entry arrays
-  that cannot get storage for the doubled size shrink to 4 slots. The arena grows
-  for the bound, not for the exact objects, so it can grow a few appends earlier
-  than in systemd, and a file closed there is one 8 MiB step larger. A new file that
-  cannot be initialized is removed; Log then applies retention and retries once.
-  A rotation without a successor emits `Archived` with the rotation reason.
-  Archiving releases the unused end of the allocation (Linux, best effort) and
-  MUST keep size and bytes, so byte identity with systemd is unaffected.
-- Storage comes from `fallocate`, `F_PREALLOCATE` or `posix_fallocate`; other
-  Unix systems and file systems without preallocation get written zeros. Windows
-  allocates when the size is set. Reservation does not cover copy-on-write
-  rewrites, device errors or truncation by others. By user decision 2026-12-23
-  only Go turns the resulting memory fault into `ErrWriterFailed`.
+- Both writers validate and filter all input fields before computing the
+  reservation, changing seal state or writing objects. Rejected fields never
+  contribute to the bound. The writers reserve the bound once, before the
+  first mutation. A full disk at this point returns an ordinary I/O error
+  and leaves the writer reusable. The declared arena MUST NOT exceed the
+  allocated file. The bound assumes new, uncompressed data. It can exceed
+  actual growth by several 8 MiB steps for repeated or compressed fields.
+- After ENTRY publication, optional array growth accounts for the current
+  aligned offset, the proposed array and one minimum array per remaining
+  normalized DATA link. An enlargement that cannot get space or would
+  exceed the ceiling falls back to four slots.
+- File creation and append-open reserve storage before mapping. Linux uses
+  `fallocate`, FreeBSD uses `posix_fallocate` and macOS uses `F_PREALLOCATE`
+  for new space. The Unix fallback writes zeros to new ranges and reads and
+  rewrites identical bytes in bounded chunks for existing ranges. Hole
+  reports alone cannot establish that blocks have storage. Failed reservation
+  preserves bytes and length but can change timestamps and block allocation.
+  Windows allocates when the size is set. Archiving newly created files on
+  Linux releases unused storage on a best-effort basis without changing bytes
+  or length. Reservation does not cover copy-on-write rewrites, device errors
+  or truncation by others. By user decision 2026-12-23 only Go turns the
+  resulting memory fault into `ErrWriterFailed`.
+- After safe creation failure, Log runs retention and retries creation once.
+  A completed outgoing archive gets `Rotated` on immediate success. On first
+  failure it gets `Archived` before any retention. Retention may delete it.
+  A successful retry emits `Created`. Both split events carry the rotation
+  reason. Report completed deletions even if later cleanup fails. An uncertain
+  creation still reports the completed archive and skips retention and retry.
 - Readers refuse header state values above ARCHIVED and sealed headers too
   short to hold `n_entry_arrays`, and ignore the 32-bit tail entry array hint
   when the declared arena ends above 4 GiB.

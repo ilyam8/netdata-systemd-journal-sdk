@@ -107,9 +107,8 @@ fn validate_entry_append_target(header: &JournalHeader, file_size: u64) -> Resul
 }
 
 impl JournalFile<super::mmap::MmapMut> {
-    /// Opens an existing file to append entries. Reserves space for the blocks
-    /// the file does not have yet; a full disk is an I/O error that leaves the
-    /// file as it was.
+    /// Opens an existing file to append entries. Reservation errors preserve
+    /// the bytes and length, though timestamps and allocation may change.
     pub fn open_for_append(file: &crate::repository::File, window_size: u64) -> Result<Self> {
         Self::open_writable(file, window_size, false)
     }

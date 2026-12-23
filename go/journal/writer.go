@@ -132,9 +132,9 @@ type Writer struct {
 	// created means that this writer made the file, so nothing follows its last
 	// object. A file that a crash left open can have data there.
 	created bool
-	// entryGrowthBound is the reserved growth of the entry being appended;
-	// entry arrays stop doubling when doubling would eat into it.
-	entryGrowthBound uint64
+	// During publication each DATA link after the current array can still
+	// need one minimum array. Earlier objects are already in appendOffset.
+	remainingDataLinks uint64
 }
 
 // ErrWriterFailed marks an uncertain mutating failure. The writer cannot be
@@ -268,10 +268,10 @@ func Open(path string) (*Writer, error) {
 // entries. For files without a tail boot ID, callers must supply an explicit
 // non-zero Options.BootID before the first append; the writer rejects the
 // append with ErrMissingBootID instead of inventing a value.
-// Errors before mutation leave the file unchanged. That includes a full disk:
-// opening reserves space for the blocks the file does not have yet. Once
-// writing begins, failures include ErrWriterFailed because the file may have
-// changed and must be inspected before recovery.
+// Opening reserves storage before publishing the online header. Reservation
+// errors preserve the bytes and length, though timestamps and allocation may
+// change. Once publication begins, failures include ErrWriterFailed and the
+// file must be inspected before recovery.
 func OpenWithOptions(path string, opts Options) (*Writer, error) {
 	opts = normalizeOpenOptions(opts)
 	if err := validateOpenOptions(opts); err != nil {
@@ -574,8 +574,6 @@ func (w *Writer) appendEntry(count int, itemLen func(int) (name, payload uint64)
 	if err := w.ensureArenaSize(w.appendOffset + bound); err != nil {
 		return err
 	}
-	w.entryGrowthBound = bound
-	defer func() { w.entryGrowthBound = 0 }()
 
 	// Storage and sealing primitives mark the first possible mutation. Read-only
 	// lookup and capacity failures leave the writer reusable.
@@ -644,7 +642,7 @@ func (w *Writer) boundEntryGrowth(count int, itemLen func(int) (name, payload ui
 	if w.compact {
 		itemSize = compactEntryItemSize
 	}
-	minArray := align8(offsetArrayObjectHeaderSize + 4*w.offsetArrayItemSize())
+	minArray := w.entryArrayBytes(4)
 	dataHeader := w.dataPayloadOffset()
 	bound := align8(entryObjectHeaderSize+uint64(count)*itemSize) + minArray
 	for i := 0; i < count; i++ {
@@ -666,24 +664,28 @@ func (w *Writer) boundEntryGrowth(count int, itemLen func(int) (name, payload ui
 	return bound
 }
 
+func (w *Writer) entryArrayBytes(capacity uint64) uint64 {
+	return align8(offsetArrayObjectHeaderSize + capacity*w.offsetArrayItemSize())
+}
+
 // entryArrayCapacity returns the doubled capacity, or the 4-slot minimum the
 // growth bound reserved when doubling could leave the rest of the entry
 // without room below the ceiling, or when the disk has no space for it.
 // Readers use each array's own size.
 func (w *Writer) entryArrayCapacity(capacity uint64) uint64 {
-	if capacity <= 4 || w.entryGrowthBound == 0 {
+	if capacity <= 4 {
 		return capacity
 	}
-	reserve := align8(w.appendOffset) + w.entryGrowthBound
+	reserve := align8(w.appendOffset) + w.remainingDataLinks*w.entryArrayBytes(4)
 	if reserve > journalAppendCeiling {
 		return 4
 	}
 	room := journalAppendCeiling - reserve
-	if capacity > room/w.offsetArrayItemSize() ||
-		align8(offsetArrayObjectHeaderSize+capacity*w.offsetArrayItemSize()) > room {
+	if capacity > room/w.offsetArrayItemSize() {
 		return 4
 	}
-	if w.ensureArenaSize(reserve+align8(offsetArrayObjectHeaderSize+capacity*w.offsetArrayItemSize())) != nil {
+	array := w.entryArrayBytes(capacity)
+	if array > room || w.ensureArenaSize(reserve+array) != nil {
 		return 4
 	}
 	return capacity
@@ -814,10 +816,12 @@ func (w *Writer) publishEntryObject(entryOffset uint64, items []entryItem, entry
 		return err
 	}
 
+	w.remainingDataLinks = uint64(len(items))
 	if err := w.appendToEntryArray(entryOffset); err != nil {
 		return err
 	}
 	for _, item := range items {
+		w.remainingDataLinks--
 		if err := w.linkDataToEntry(item.offset, entryOffset, item.linkState); err != nil {
 			return err
 		}

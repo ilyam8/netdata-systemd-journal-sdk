@@ -9,7 +9,7 @@ import (
 	"syscall"
 )
 
-const zeroFillChunk = 256 * 1024
+const reservationChunk = 256 * 1024
 
 // reserveFileSpace gives every block of [from, to) storage and keeps the bytes
 // that are already there. A write through a shared mapping of a block without
@@ -37,7 +37,7 @@ func reserveRange(f *os.File, from, to uint64) error {
 		end := min(to, size)
 		err := allocateExistingRange(f, from, end)
 		if allocationUnsupported(err) {
-			err = fillHoles(f, from, end)
+			err = backExistingRange(f, from, end)
 		}
 		if err != nil {
 			return err
@@ -67,42 +67,26 @@ func allocationUnsupported(err error) bool {
 		errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.EPERM)
 }
 
-// fillHoles writes zeros where the file has no storage. A file system that
-// cannot report holes describes the whole range as data and is left alone.
-func fillHoles(f *os.File, from, to uint64) error {
-	if !canSeekHoles {
-		return nil
-	}
+// A file system may report the whole file as data even when it has holes.
+// Under the single-writer contract we can back every block before mapping
+// by writing its original contents, including zeros read from holes.
+func backExistingRange(f *os.File, from, to uint64) error {
+	buf := make([]byte, min(reservationChunk, to-from))
 	for from < to {
-		hole, err := f.Seek(int64(from), seekHole)
-		if allocationUnsupported(err) {
-			return nil
-		}
-		if err != nil {
+		chunk := buf[:min(uint64(len(buf)), to-from)]
+		if _, err := f.ReadAt(chunk, int64(from)); err != nil {
 			return err
 		}
-		if uint64(hole) >= to {
-			return nil
-		}
-		end := to
-		data, err := f.Seek(hole, seekData)
-		if err != nil && !errors.Is(err, syscall.ENXIO) {
+		if _, err := f.WriteAt(chunk, int64(from)); err != nil {
 			return err
 		}
-		// ENXIO means that no data follows the hole.
-		if err == nil {
-			end = min(uint64(data), to)
-		}
-		if err := writeZeros(f, uint64(hole), end); err != nil {
-			return err
-		}
-		from = end
+		from += uint64(len(chunk))
 	}
 	return nil
 }
 
 func writeZeros(f *os.File, from, to uint64) error {
-	zeros := make([]byte, min(zeroFillChunk, to-from))
+	zeros := make([]byte, min(reservationChunk, to-from))
 	for from < to {
 		n, err := f.WriteAt(zeros[:min(uint64(len(zeros)), to-from)], int64(from))
 		if err != nil {

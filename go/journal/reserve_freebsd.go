@@ -6,12 +6,6 @@ import (
 	"syscall"
 )
 
-const (
-	canSeekHoles = true
-	seekData     = 3
-	seekHole     = 4
-)
-
 func allocateExistingRange(f *os.File, from, to uint64) error { return allocateNewRange(f, from, to) }
 
 func allocateNewRange(f *os.File, from, to uint64) error {

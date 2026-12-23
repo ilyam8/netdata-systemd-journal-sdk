@@ -124,8 +124,9 @@ type LogLifecycleEventType string
 
 const (
 	LogLifecycleCreated LogLifecycleEventType = "created"
-	// LogLifecycleArchived finalizes a file without a successor: by root
-	// retention, or by a rotation that could not create the next file.
+	// LogLifecycleArchived reports a file finalized without a successor.
+	// If rotation retries creation, Archived precedes retention and a
+	// successful retry reports Created with the rotation reason.
 	LogLifecycleArchived LogLifecycleEventType = "archived"
 	LogLifecycleRotated  LogLifecycleEventType = "rotated"
 	LogLifecycleDeleted  LogLifecycleEventType = "deleted"
@@ -932,49 +933,70 @@ func (l *Log) ensureWriter(entryOpts EntryOptions, reason LogLifecycleReason) er
 	if l.writer != nil {
 		return nil
 	}
+	return l.createWriter(entryOpts, reason, "")
+}
+
+// A preflight rejection or an uncertain create must never be retried.
+func (l *Log) tryCreateWriter(path string, opts Options) (w *Writer, retryable bool, err error) {
+	if l.rootRetention {
+		if err := requireRootPathAbsent(path); err != nil {
+			return nil, false, err
+		}
+	}
+	w, err = Create(path, opts)
+	if errors.Is(err, ErrWriterFailed) {
+		// The unfinished file still exists. Keep its path for recovery.
+		l.active = path
+		return nil, false, l.recordFailure(err)
+	}
+	return w, err != nil, err
+}
+
+// The first attempt owns the outgoing archive. Report it before any cleanup
+// can remove it. A retry then creates a file with no pending archive.
+func (l *Log) createWriter(entryOpts EntryOptions, reason LogLifecycleReason, archivedPath string) error {
 	opts := l.options
 	opts.FileID = UUID{}
 	if opts.HeadSeqnum == 0 {
 		opts.HeadSeqnum = 1
 	}
+	var path string
 	if l.strict {
-		if l.rootRetention {
-			if err := requireRootPathAbsent(l.systemdActivePath()); err != nil {
-				return err
-			}
-		}
-		l.active = l.systemdActivePath()
+		path = l.systemdActivePath()
 	} else {
 		headRealtime := entryOpts.RealtimeUsec
 		if headRealtime == 0 {
 			headRealtime = uint64(time.Now().UnixMicro())
 		}
-		l.active = l.chainPathFor(opts.SeqnumID, opts.HeadSeqnum, headRealtime)
+		path = l.chainPathFor(opts.SeqnumID, opts.HeadSeqnum, headRealtime)
 	}
-	w, err := Create(l.activePath(), opts)
-	if err != nil && !errors.Is(err, ErrWriterFailed) {
-		// Retention normally runs once the new file exists. On a full disk it has
-		// to run first: it may free the space that the file needs.
-		if err := l.enforceRetention(l.activePath()); err != nil {
+
+	w, retryable, err := l.tryCreateWriter(path, opts)
+	if err != nil {
+		if archivedPath != "" {
+			l.emitLifecycle(LogLifecycleEvent{Type: LogLifecycleArchived, Reason: reason, ArchivedPath: archivedPath})
+			archivedPath = ""
+		}
+		if !retryable {
 			return err
 		}
-		w, err = Create(l.activePath(), opts)
-	}
-	if err != nil {
-		if !errors.Is(err, ErrWriterFailed) {
-			l.active = ""
+		if err := l.enforceRetention(path); err != nil {
+			return err
 		}
-		return l.recordFailure(err)
+		w, _, err = l.tryCreateWriter(path, opts)
+		if err != nil {
+			return err
+		}
 	}
+	l.active = path
 	l.writer = w
 	l.entriesInFile = 0
-	if reason != LogLifecycleReasonRotation {
-		l.emitLifecycle(LogLifecycleEvent{
-			Type:       LogLifecycleCreated,
-			Reason:     reason,
-			ActivePath: l.activePath(),
-		})
+	event := LogLifecycleEvent{Type: LogLifecycleCreated, Reason: reason, ActivePath: path}
+	if archivedPath != "" {
+		event.Type = LogLifecycleRotated
+		event.ArchivedPath = archivedPath
 	}
+	l.emitLifecycle(event)
 	return nil
 }
 
@@ -1012,19 +1034,9 @@ func (l *Log) rotate(entryOpts EntryOptions) error {
 	}
 	l.options.SeqnumID = seqnumID
 	l.options.HeadSeqnum = nextSeqnum
-	if err := l.ensureWriter(entryOpts, LogLifecycleReasonRotation); err != nil {
-		if !errors.Is(err, ErrWriterFailed) {
-			// The next append creates the successor, so this file gets its own event.
-			l.emitLifecycle(LogLifecycleEvent{Type: LogLifecycleArchived, Reason: LogLifecycleReasonRotation, ArchivedPath: archivedPath})
-		}
+	if err := l.createWriter(entryOpts, LogLifecycleReasonRotation, archivedPath); err != nil {
 		return err
 	}
-	l.emitLifecycle(LogLifecycleEvent{
-		Type:         LogLifecycleRotated,
-		Reason:       LogLifecycleReasonRotation,
-		ArchivedPath: archivedPath,
-		ActivePath:   l.activePath(),
-	})
 	// Rotation owns this creation's cleanup attempt, including the default
 	// policy's retry behavior after a cleanup error.
 	l.retentionWriter = l.writer

@@ -10,6 +10,14 @@ struct Events(Mutex<Vec<LogLifecycleEvent>>);
 
 impl LogLifecycleObserver for Events {
     fn on_event(&self, event: &LogLifecycleEvent) {
+        if let LogLifecycleEvent::Archived { archived, .. }
+        | LogLifecycleEvent::Rotated { archived, .. } = event
+        {
+            assert!(
+                Path::new(archived.path()).is_file(),
+                "missing archive at {event:?}"
+            );
+        }
         self.0.lock().unwrap().push(event.clone());
     }
 }
@@ -79,6 +87,7 @@ fn stored_files(directory: &Path) -> Vec<(PathBuf, u64, u64)> {
 
 #[test]
 fn log_records_again_after_a_full_disk() {
+    let _guard = super::tests::ARCHIVE_SYNC_TEST_LOCK.lock().unwrap();
     for (strict, root) in [(false, false), (true, false), (true, true)] {
         let dir = tempfile::tempdir().unwrap();
         let events = Arc::new(Events::default());
@@ -138,6 +147,7 @@ fn log_records_again_after_a_full_disk() {
 /// next file needs.
 #[test]
 fn log_applies_retention_before_giving_up_on_space() {
+    let _guard = super::tests::ARCHIVE_SYNC_TEST_LOCK.lock().unwrap();
     for root in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let events = Arc::new(Events::default());
@@ -192,6 +202,7 @@ fn log_applies_retention_before_giving_up_on_space() {
 /// next write.
 #[test]
 fn log_stops_when_a_failed_creation_leaves_something_behind() {
+    let _guard = super::tests::ARCHIVE_SYNC_TEST_LOCK.lock().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let mut log = Log::new(
         dir.path(),
@@ -211,6 +222,7 @@ fn log_stops_when_a_failed_creation_leaves_something_behind() {
 /// they need new blocks to rewrite old ones.
 #[test]
 fn log_on_a_real_full_file_system() {
+    let _guard = super::tests::ARCHIVE_SYNC_TEST_LOCK.lock().unwrap();
     use std::io::Write;
 
     let Some(root) = std::env::var_os("JOURNAL_SDK_SMALL_FS").map(PathBuf::from) else {
@@ -270,4 +282,139 @@ fn log_on_a_real_full_file_system() {
     let files = stored_files(&directory);
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].1, total);
+}
+
+#[test]
+fn array_growth_keeps_history_within_budget() {
+    let _guard = super::tests::ARCHIVE_SYNC_TEST_LOCK.lock().unwrap();
+    const MIB: u64 = 1 << 20;
+    for compact in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(
+            RotationPolicy::default().with_size_of_journal_file(28 * MIB),
+            RetentionPolicy::default().with_size_of_journal_files(32 * MIB),
+        )
+        .with_compact(compact)
+        .with_strict_systemd_naming(true)
+        .with_root_retention(true);
+        let mut log = Log::new(dir.path(), config).unwrap();
+        for i in 1..=6 {
+            // The global array grows on row five and both DATA arrays on row six.
+            let mut field = b"MESSAGE=".to_vec();
+            field.resize(8 + if i == 5 { 20 << 20 } else { 20 }, b'a' + i as u8);
+            append(
+                &mut log,
+                &[b"ONE=same", b"TWO=same", &field],
+                1_700_000_000_000_000 + i,
+                i,
+            )
+            .unwrap();
+            if i >= 5 {
+                assert_eq!(
+                    std::fs::metadata(log.active_path().unwrap()).unwrap().len(),
+                    24 * MIB,
+                    "compact={compact} row={i}"
+                );
+            }
+        }
+        let directory = log.journal_directory().to_path_buf();
+        log.close().unwrap();
+        assert!(matches!(stored_files(&directory).as_slice(), [(_, 6, 6)]));
+    }
+}
+
+#[test]
+fn rotation_reports_archive_before_retry_retention() {
+    let _guard = super::tests::ARCHIVE_SYNC_TEST_LOCK.lock().unwrap();
+    for (strict, root) in [(false, false), (true, false), (true, true)] {
+        for failures in [1, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            let events = Arc::new(Events::default());
+            let config = config(
+                RotationPolicy::default().with_number_of_entries(1),
+                RetentionPolicy::default()
+                    .with_duration_of_journal_files(Duration::from_secs(3600)),
+            )
+            .with_strict_systemd_naming(strict)
+            .with_root_retention(root);
+            let mut log =
+                Log::new_with_lifecycle_observer(dir.path(), config, events.clone()).unwrap();
+            append(
+                &mut log,
+                &[b"MESSAGE=first"],
+                now_usec() - 2 * 3_600_000_000,
+                1,
+            )
+            .unwrap();
+            events.take();
+            log.injected_create_failures = failures;
+            let result = append(&mut log, &[b"MESSAGE=next"], now_usec(), 2);
+            let seen = events.take();
+            let [
+                LogLifecycleEvent::Archived {
+                    archived,
+                    reason: LogLifecycleReason::Rotation,
+                },
+                LogLifecycleEvent::RetainedDeleted { files },
+                rest @ ..,
+            ] = seen.as_slice()
+            else {
+                panic!("strict={strict} root={root} failures={failures}: {seen:?}");
+            };
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].path(), archived.path());
+            if failures == 2 {
+                assert_disk_full(&log, result);
+                assert!(log.active_path().is_none() && rest.is_empty());
+            } else {
+                result.unwrap();
+                assert!(
+                    matches!(rest, [LogLifecycleEvent::Created { active, reason:LogLifecycleReason::Rotation }] if Path::new(active.path()) == log.active_path().unwrap())
+                );
+                assert!(matches!(
+                    stored_files(log.journal_directory()).as_slice(),
+                    [(_, 1, 2)]
+                ));
+            }
+            log.close_without_retention().unwrap();
+        }
+    }
+}
+
+#[test]
+fn rotation_reports_archive_when_successor_is_unsafe_to_retry() {
+    let _guard = super::tests::ARCHIVE_SYNC_TEST_LOCK.lock().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let events = Arc::new(Events::default());
+    let config = config(
+        RotationPolicy::default().with_number_of_entries(1),
+        RetentionPolicy::default().with_duration_of_journal_files(Duration::from_secs(3600)),
+    );
+    let mut log = Log::new_with_lifecycle_observer(dir.path(), config, events.clone()).unwrap();
+    append(
+        &mut log,
+        &[b"MESSAGE=first"],
+        now_usec() - 2 * 3_600_000_000,
+        1,
+    )
+    .unwrap();
+    events.take();
+    let realtime = now_usec();
+    let blocker = log.journal_directory().join(format!(
+        "system@{}-{:016x}-{realtime:016x}.journal",
+        log.seqnum_id.simple(),
+        2
+    ));
+    std::fs::create_dir(&blocker).unwrap();
+    append(&mut log, &[b"MESSAGE=blocked"], realtime, 2).unwrap_err();
+    assert!(log.is_poisoned());
+    assert!(blocker.is_dir());
+    let seen = events.take();
+    assert!(matches!(
+        seen.as_slice(),
+        [LogLifecycleEvent::Archived {
+            reason: LogLifecycleReason::Rotation,
+            ..
+        }]
+    ));
 }

@@ -391,3 +391,131 @@ enough (copy-on-write file systems, a failing disk), the Go writer returns
 None yet.
 
 Append regression entries here only after this SOW was completed or closed and later testing or use found broken behavior. Use a dated `## Regression - YYYY-MM-DD` heading at the end of the file. Never prepend regression content above the original SOW narrative.
+
+## Regression - 2026-12-23
+
+The user requested fixes for all four pre-merge findings on `18f04e9d`,
+regression tests, a design review before implementation and a fresh pre-merge
+review. The scope remains the paired SDK writers.
+
+- Array growth adds the full entry estimate after writing DATA and ENTRY.
+  Four small entries followed by a 20 MiB entry take 48 MiB instead of 24 MiB.
+  With a 32 MiB root budget, closing the Go log deletes its only archive.
+- When preallocation and hole reporting are unavailable, append-open accepts
+  existing sparse files. The portable fallback left only 64 KiB of an 8 MiB
+  journal backed on tmpfs.
+- If successor creation fails, retention can delete the outgoing file before
+  its lifecycle notification. Existing tests separated expiry from rotation.
+- Rust reserves space before applying field policy. Large rejected fields can
+  grow the file or prevent accepted fields from fitting. The field tests used
+  small values and checked only published rows.
+
+Validation will cover entry-array boundaries, retained files, sparse reopen,
+creation retries with expiry, rejected and filtered fields, disk exhaustion,
+Go/Rust compatibility and the existing writer tests. All fixtures are synthetic.
+
+### Regression design and decision
+
+The requested independent design review checked both publication loops,
+fallback I/O, seal handling and lifecycle ownership before implementation.
+Use the current aligned offset plus the proposed array and a minimum array
+for each remaining normalized link. Keep the whole-entry estimate only for
+the initial reservation. Existing-range fallback reads bounded chunks and
+writes their exact contents back before mapping. Hole reports cannot prove
+storage. This adds linear I/O when native reservation is unsupported.
+Rust validates and filters before estimating, reserving or evolving seals.
+
+The user chose A. A failed first successor attempt emits Archived(Rotation)
+before retention can delete that file. A successful retry emits
+Created(Rotation). Immediate success still emits Rotated. This keeps the
+outgoing archive eligible in normal retention order. An unsafe failure still
+reports the finalized archive and stops without retention or retry.
+
+### Regression validation and pre-merge review
+
+The four original failure modes reproduced at `18f04e9d`. The previous
+growth tests checked small rows or a growth step without simultaneous
+index growth. The sparse tests ran on systems with native allocation or
+useful hole reporting. The rotation tests had no expired outgoing file.
+The Rust validation tests checked small inputs and two tests deliberately
+relied on late validation as a way to interrupt publication.
+
+- Both layouts and both writers now keep six rows and one 24 MiB archive
+  under the 32 MiB root budget. The fifth row contains a 20 MiB value.
+  Both DATA posting lists grow on row six. Exact-fit and one-byte-over
+  tests cover zero, one and two remaining links. The full-disk loops use
+  two shared fields and verify the resulting index after space returns.
+- Both portable existing-range implementations back a sparse file without
+  changing bytes. A read-only descriptor and a short range read fail.
+  On Linux a Go test build using the generic Unix allocation backend
+  opened a sparse journal with 36 MiB of ballast on a 40 MiB tmpfs.
+  It returned ENOSPC, preserved all bytes, then reopened successfully after
+  releasing the ballast and verified the index after a fourth append.
+  Both normal writers also passed their real full-tmpfs tests.
+- A failed first creation reports the completed archive while it still
+  exists in chain, strict and root modes. One and two refusals cover both
+  retry outcomes. An uncertain successor stops further mutation. Review
+  caught two related Go cases. Preserve the recovery path if the unfinished
+  file could not be removed, and expose no tentative path on cleanup error.
+  A directory sync failure after unlink used to suppress the deletion event.
+  A failing test confirmed this and the fix reports completed deletions
+  before returning the original cleanup error, as Rust already does.
+- The Rust direct writer filters before counting fields, including across
+  the stack and heap collection paths. Raw framing has one validator shared
+  with the log writer. A refused reservation cannot mask malformed input or
+  block a valid row with a large dropped field. Late invalid input leaves
+  bytes and seals usable. Two tests which previously relied on streamed
+  validation now exercise real failure after DATA publication using a
+  broken index, including close and drop. The existing four mutation-stage
+  poisoning tests still pass.
+
+Validation of the corrected branch:
+
+- Go vet and full Go tests on Linux and macOS, focused Go race tests on
+  macOS, and nine focused Go tests on each of Windows Server 2016 and 2022
+  passed. The Windows checks exercised the shared writer and lifecycle
+  code. Rust runtime tests ran on Linux. No Windows Rust run was made.
+- The locked Rust workspace passed 836 tests as an unprivileged user with
+  the required UTF-8 test locale. Go formatting, rustfmt for all changed
+  files, the duplication check, 16 wiki pages and 39 examples passed.
+- `run_byte_identity.py --final-state all` matched all three writers in the
+  online, offline and archived states. Two additional 14-row fixtures with
+  a 6 MiB value at row five or six and later 3 MiB values produced identical
+  32 MiB files in all three writers. Stock verification passed for all six
+  files. Reference: systemd/systemd @ c0a5a2516d28601fb3afc1a77d7b42fcfe38fced,
+  v260.1, built with the repository dataset ingester.
+- The live feature matrix passed 18/18 with systemd 257.13, live growth
+  passed 20 observations, locks passed 4/4 and the directory matrix passed.
+- Go journal cross-builds passed for FreeBSD amd64 and 386, OpenBSD amd64,
+  Linux arm64 and 386, and Windows amd64. An extra NetBSD amd64 check failed
+  on the missing syscall.SYS_MSYNC constant in mmap_unix.go on both
+  `8b121f5f` and this branch. This is a pre-existing portability issue
+  outside the reservation change. The earlier ext4, XFS and Btrfs evidence
+  above was not repeated for this correction.
+
+Performance and review disposition:
+
+- On macOS eight warm Go append-opens of a 24 MiB file averaged 3.96 ms
+  with the bounded fallback and 0.116 ms with the old hole probe. The
+  fallback does one full read and write only when no native existing-range
+  reservation is available. The archive-only path still bypasses it.
+  The fallback tests require complete I/O even if the file appears dense.
+- Alternating Go writer_core_bench runs against the original PR used 32
+  mixed-cardinality fields. Initial macOS medians varied by layout from
+  -10% to +9%. With publication disabled and a single CPU or Go scheduler
+  thread, 12 measured pairs per layout showed opposite directions across
+  platforms. Linux regular and compact throughput changed +5.1% and -5.1%,
+  macOS -4.8% and +4.4%. These noisy timings establish no consistent change
+  or precise performance bound. The loop counts remaining links with one
+  decrement per normalized item. Only growth computes the byte allowance.
+- Rechecked the PR against `8b121f5f`, including all three array expansion
+  paths in each writer, sealed and filtered writes, both mapping and
+  archive-only paths, retry safety, retention accounting, verifier error
+  classification and lifecycle ordering. No additional blocking finding.
+  The existing copy-on-write and Windows follow-ups above remain unchanged.
+- Updated the writer guides, API comments, product scope, compatibility
+  recipe and status ledger. The workflow, command surface and reader
+  contracts did not change. No AGENTS, README, CLI help or reader guide
+  change is needed. The new tests use synthetic records. No host identities,
+  credentials, private paths or raw logs are included. The open-state SOW
+  audit reported SOW initialization complete and clean.

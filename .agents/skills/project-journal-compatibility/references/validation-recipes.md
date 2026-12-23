@@ -114,6 +114,17 @@ Use when changing arena growth, file creation, append-open or archiving.
 - Mocked refusals run everywhere: Go `reserveSpace`, Rust `REFUSE_RESERVATION`.
   They prove that nothing is mutated before the space exists, not that the space
   exists.
+- Exercise global and per-DATA array growth on consecutive entries in both
+  layouts. Include a large fifth entry and verify retained history under a
+  byte limit. Check exact ceiling fits, including the last DATA link.
+- Force fallback reservation of an existing sparse range. Check allocated
+  bytes, unchanged contents and length, short reads and write errors. A
+  successful hole query alone cannot establish allocation.
+- Refuse successor creation while the outgoing archive is expired. Check
+  archive existence inside the callback, then deletion and, on successful
+  retry, creation. Also test a failed retry and an unsafe first failure.
+- Exercise invalid and filtered large fields under a reservation refusal.
+  A late invalid item must leave bytes, seals and writer health intact.
 - For a real full disk, mount a small file system (tmpfs 40 MiB, ext4 200 MiB, XFS
   320 MiB) in a privileged Linux container, set `JOURNAL_SDK_SMALL_FS` to its path and run Go
   `TestLogOnRealFullFileSystem` and Rust `log_on_a_real_full_file_system`. Cover

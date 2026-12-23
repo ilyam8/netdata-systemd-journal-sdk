@@ -551,9 +551,12 @@ empty file when needed, and leaves its successor lazy. `Archived` lifecycle
 events describe finalization without a successor; ordinary rotations retain
 their existing `Rotated` event. Successful finalization emits `Archived` before
 any deletion, including retired files and close; empty-file disposal is not an
-archive event. In unreleased source builds, a rotation that cannot create the
-next file also emits `Archived`, in both retention modes; see
-[[Writer-APIs|Writer APIs]], Full Disks. Even eager construction may return
+archive event. In unreleased source builds, a failed first attempt to create
+the next file during rotation emits `Archived` before retention in both modes.
+A successful retry emits `Created`. Both events carry
+`LogLifecycleReason::Rotation`. See [[Writer-APIs|Writer APIs]], Full Disks.
+
+Even eager construction may return
 without an active file when startup maintenance finalizes a recovered file. New
 root files use the current configuration, including compact layout, rather than
 inheriting the recovered file's layout.

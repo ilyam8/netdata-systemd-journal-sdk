@@ -157,7 +157,12 @@ fn append_uses_the_remaining_space_on_a_full_disk() {
         let _full = Reservations::refuse_when(move || refuse.get());
         let mut append = |journal: &mut JournalFile<MmapMut>, i: u64| {
             writer
-                .add_entry(journal, &[b"SHARED=value"], 1_000_000 + i, i + 1)
+                .add_entry(
+                    journal,
+                    &[b"SHARED=value", b"SECOND=value"],
+                    1_000_000 + i,
+                    i + 1,
+                )
                 .map(|()| writer.append_offset.get())
         };
 
@@ -261,4 +266,46 @@ fn writable_files_have_storage() {
     drop(JournalFile::<MmapMut>::open_for_append(&file, WINDOW).unwrap());
     assert_allocated("opened");
     assert_eq!(std::fs::read(file.as_path()).unwrap(), content);
+}
+
+#[test]
+fn only_accepted_fields_need_space() {
+    let dir = TempDir::new().unwrap();
+    let file = repository_file(&dir);
+    let mut journal = JournalFile::<MmapMut>::create(&file, options()).unwrap();
+    let mut writer = JournalWriter::new(&mut journal, 1, uuid(4)).unwrap();
+    let mut large = b"bad=".to_vec();
+    large.resize(10 << 20, b'x');
+    let app = EntryWriteOptions::default().field_name_policy(FieldNamePolicy::JournalApp);
+    let strict = EntryWriteOptions::default().field_name_policy(FieldNamePolicy::Journald);
+    let good = EntryField::raw(b"MESSAGE=ok");
+    let _full = Reservations::refuse_when(|| panic!("reserved space for a rejected field"));
+    for (i, invalid) in [EntryField::raw(&large), EntryField::structured(b"", &large)]
+        .into_iter()
+        .enumerate()
+    {
+        let realtime = 1_000_000 + i as u64;
+        for (fields, policy) in [
+            (&[invalid][..], app),
+            (&[good, invalid][..], strict),
+            (&[good, EntryField::raw(b"=bad")][..], app),
+        ] {
+            assert!(matches!(
+                writer.add_entry_fields_with_options(
+                    &mut journal,
+                    fields.iter().copied(),
+                    realtime,
+                    realtime,
+                    policy
+                ),
+                Err(JournalError::InvalidField)
+            ));
+            assert!(!writer.is_poisoned());
+        }
+        writer
+            .add_entry_fields_with_options(&mut journal, [good, invalid], realtime, realtime, app)
+            .unwrap();
+    }
+    drop(journal);
+    assert_entries(file.as_path(), 2);
 }
