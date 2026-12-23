@@ -300,6 +300,8 @@ Reader compatibility:
   `ReadAt` remains an explicit option for tests, diagnostics,
   constrained-platform investigation, and controlled fallback evidence only; it
   is not a production reader mode.
+- Go Netdata queries must release file descriptors and mapped windows on
+  a recovered memory fault, including during initial FIELD enumeration.
 - Reader SDKs should expose a current-entry payload visitor/enumerator hot path
   so consumers that already operate on `FIELD=value` bytes do not need to
   materialize full entry maps.

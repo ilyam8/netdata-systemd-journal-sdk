@@ -6,8 +6,7 @@ Status: completed
 
 `completed` is the successful terminal status. `done` is a directory name, not a status value. Do not use `Status: done` or `Status: complete`.
 
-Sub-state: implemented in Go and Rust on `sow-0188/reserve-disk-space` and
-reviewed. Nothing is published.
+Sub-state: implemented and reviewed, including Go reader cleanup during FIELD enumeration.
 
 ## Requirements
 
@@ -519,3 +518,34 @@ Performance and review disposition:
   change is needed. The new tests use synthetic records. No host identities,
   credentials, private paths or raw logs are included. The open-state SOW
   audit reported SOW initialization complete and clean.
+
+## Regression - 2026-12-23
+
+A query can fault before its caller installs reader cleanup. The earlier test truncates during row exploration,
+after FIELD enumeration. A Netdata reproduction with four pre-enumeration truncations left four mapped files.
+The user requested correction of this failure and regression coverage. The existing Go-specific fault handling
+decision applies. Rust uses scoped ownership and needs no change for a Go panic crossing a Go reader.
+
+### Regression plan
+
+Give one per-file scope ownership of the reader before any mapped FIELD access and retain explicit close error
+reporting. Verify an actual truncated reader at this boundary, the original late fault test and other opens
+in go/journal/netdata.go. Run Go journal and consumer tests and audit the SOW. No file, format, query or Rust
+API changes. Check for additional vulnerable reader lifetimes, keep synthetic data only and retain the prior
+interoperability evidence for unchanged I/O. Review locally and commit before integration.
+
+### Regression validation
+
+- A real mapped journal truncated between open and FIELD enumeration left an open descriptor and an 8 MiB mapping
+  before the fix. With cleanup registered before enumeration, the new test observes a memory fault, matching map
+  and unmap counts, zero mapped bytes and a closed descriptor. The later row-exploration fault test still passes.
+- Go on macOS arm64 passed go test -count=1 -race ./... and go vet ./... from go/. After preserving the original
+  page stop check on a skipped file, the Netdata and query cleanup tests passed again under the race detector
+  and vet passed. The production duplication check found no new duplication.
+- Self-review covered progress, file selection, early returns, close errors and other reader opens in netdata.go.
+  Each mapped access is now within the reader cleanup scope. No new runtime host interactions or dependencies.
+  The change only concerns Go resource lifetime on panic. Existing interoperation evidence for the unchanged
+  journal format, writer and reader output still applies. No Rust changes or new follow-ups.
+- Updated product scope and SOW status. No workflow, skill, CLI or documented usage change requires edits to
+  AGENTS.md, project skills, README, guides or help. Fixtures are synthetic. No private information is recorded.
+  The SOW audit reported SOW initialization complete and clean.

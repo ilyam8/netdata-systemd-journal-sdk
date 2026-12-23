@@ -113,7 +113,8 @@ None.
   2026-12-23. Both writers reserve storage before publication. Go also
   survives a mapped fault and uses less heap for strict verification.
   Pre-merge corrections cover array sizing, existing sparse files, rotation
-  event order and Rust field prevalidation. Two related Windows items wait
+  event order, Rust field prevalidation and Go query reader cleanup on a
+  mapped fault during FIELD enumeration. Two related Windows items wait
   for a user decision.
 
 - SOW-0163 - v0.11.0 Release Preparation: completed 2026-12-10 in the release

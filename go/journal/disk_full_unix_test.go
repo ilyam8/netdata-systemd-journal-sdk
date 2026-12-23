@@ -350,6 +350,42 @@ func TestArchiveReleasesUnusedSpace(t *testing.T) {
 
 // A caller can recover the memory fault of a query. The file must not stay
 // mapped then: a tmpfs frees the space of a deleted file only after that.
+func TestQueryClosesReaderOnFieldIndexFault(t *testing.T) {
+	path := createExplorerManyJournal(t, 10)
+	f := SystemdJournalPluginCompatibleNetdataFunction()
+	options := DefaultNetdataFunctionRunOptions()
+	progress := netdataProgressContext{CurrentFile: 1, TotalFiles: 1}
+	combined := newNetdataCombinedResult()
+	reader, ok := f.openExplorerFile(path, options, progress, &combined)
+	if !ok {
+		t.Fatal(combined.FileErrors)
+	}
+	access := reader.accessor
+	if access.stats().MappedBytes == 0 {
+		t.Fatal("expected a mapped journal")
+	}
+	// The first mapped access in a full query is FIELD enumeration.
+	if err := os.Truncate(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	fault := func() (reason any) {
+		defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
+		defer func() { reason = recover() }()
+		_, _ = f.exploreSelectedFile(reader, netdataSelectedJournalFile{Path: path}, progress,
+			netdataRequest{}, nil, options, nil, nil, &combined)
+		return nil
+	}()
+	if _, ok := fault.(interface{ Addr() uintptr }); !ok {
+		t.Fatalf("expected a mapped FIELD fault, got %v", fault)
+	}
+	if stats := access.stats(); stats.MappedBytes != 0 || stats.MapCount != stats.UnmapCount {
+		t.Errorf("reader windows left mapped: %+v", stats)
+	}
+	if _, err := reader.file.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("file still open after query fault: %v", err)
+	}
+}
+
 func TestQueryClosesFilesAfterMemoryFault(t *testing.T) {
 	defer debug.SetGCPercent(debug.SetGCPercent(-1)) // finalizers close files, too
 	path := createExplorerManyJournal(t, 20_000)

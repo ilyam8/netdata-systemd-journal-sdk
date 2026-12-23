@@ -1021,11 +1021,18 @@ func (f NetdataJournalFunction) exploreFiles(files []netdataSelectedJournalFile,
 		if shouldStopBeforeFile(&combined, deadline, options) {
 			break
 		}
-		stop, err := f.exploreSelectedFile(file, index, totalFiles, started, request, deadline, options, pageWindow, samplingState, &combined)
-		if err != nil {
-			return combined, err
+		progress := netdataProgressContext{CurrentFile: index + 1, TotalFiles: totalFiles, Started: started}
+		reader, ok := f.openExplorerFile(file.Path, options, progress, &combined)
+		if ok {
+			stop, err := f.exploreSelectedFile(reader, file, progress, request, deadline, options, pageWindow, samplingState, &combined)
+			if err != nil {
+				return combined, err
+			}
+			if stop {
+				break
+			}
 		}
-		if stop || canStopNetdataFileLoop(combined, request, files, index+1) {
+		if canStopNetdataFileLoop(combined, request, files, index+1) {
 			break
 		}
 	}
@@ -1035,19 +1042,19 @@ func (f NetdataJournalFunction) exploreFiles(files []netdataSelectedJournalFile,
 	return combined, nil
 }
 
-func (f NetdataJournalFunction) exploreSelectedFile(file netdataSelectedJournalFile, index, totalFiles int, started time.Time, request netdataRequest, deadline *time.Time, options NetdataFunctionRunOptions, pageWindow *netdataPageWindow, samplingState *explorerSamplingState, combined *netdataCombinedResult) (bool, error) {
-	progress := netdataProgressContext{CurrentFile: index + 1, TotalFiles: totalFiles, Started: started}
-	reader, ok := f.openExplorerFile(file.Path, request, options, progress, combined)
-	if !ok {
-		return false, nil
-	}
+func (f NetdataJournalFunction) exploreSelectedFile(
+	reader *Reader, file netdataSelectedJournalFile, progress netdataProgressContext,
+	request netdataRequest, deadline *time.Time, options NetdataFunctionRunOptions,
+	pageWindow *netdataPageWindow, samplingState *explorerSamplingState, combined *netdataCombinedResult,
+) (bool, error) {
 	closed := false
 	defer func() {
 		if !closed { // a panic, such as a memory fault that the caller recovers
 			_ = reader.Close()
 		}
 	}()
-	fileQuery := request.fileQuery(totalFiles, reader.Header(), file.Order)
+	f.addExplorerColumnFields(file.Path, request, reader, combined)
+	fileQuery := request.fileQuery(progress.TotalFiles, reader.Header(), file.Order)
 	control := configureNetdataExplorerControl(request, file.Order, deadline, options, progress, pageWindow, samplingState, combined)
 	result, err := reader.exploreCursorRows(fileQuery, f.Config.ExplorerStrategy, control)
 	stopReason := control.StopReason()
@@ -1069,7 +1076,7 @@ func (f NetdataJournalFunction) exploreSelectedFile(file netdataSelectedJournalF
 	return applyExplorerStopReason(stopReason, options, combined), nil
 }
 
-func (f NetdataJournalFunction) openExplorerFile(path string, request netdataRequest, options NetdataFunctionRunOptions, progress netdataProgressContext, combined *netdataCombinedResult) (*Reader, bool) {
+func (f NetdataJournalFunction) openExplorerFile(path string, options NetdataFunctionRunOptions, progress netdataProgressContext, combined *netdataCombinedResult) (*Reader, bool) {
 	reader, err := OpenFileWithOptions(path, f.Config.ReaderOptions)
 	if err != nil {
 		combined.SkippedFiles++
@@ -1079,7 +1086,6 @@ func (f NetdataJournalFunction) openExplorerFile(path string, request netdataReq
 	}
 	combined.MatchedFiles++
 	combined.MatchedPaths = append(combined.MatchedPaths, path)
-	f.addExplorerColumnFields(path, request, reader, combined)
 	return reader, true
 }
 
