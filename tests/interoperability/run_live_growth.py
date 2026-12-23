@@ -80,7 +80,8 @@ def main() -> None:
                                 physical = os.fstat(journal.fileno()).st_size
                             declared = sum(int.from_bytes(header[i:i+8], "little") for i in (88, 96))
                             if stage["stage"] == "prepared":
-                                assert declared > physical > 8 * 1024 * 1024, (declared, physical)
+                                # The writer reads every field before it changes the file.
+                                assert physical == declared == 8 * 1024 * 1024, (declared, physical)
                             elif stage["stage"] == "committed":
                                 assert physical >= declared > 8 * 1024 * 1024, (declared, physical)
                             for name, tool in tools.items():

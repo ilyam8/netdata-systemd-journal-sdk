@@ -300,6 +300,8 @@ Reader compatibility:
   `ReadAt` remains an explicit option for tests, diagnostics,
   constrained-platform investigation, and controlled fallback evidence only; it
   is not a production reader mode.
+- Go Netdata queries must release file descriptors and mapped windows on
+  a recovered memory fault, including during initial FIELD enumeration.
 - Reader SDKs should expose a current-entry payload visitor/enumerator hot path
   so consumers that already operate on `FIELD=value` bytes do not need to
   materialize full entry maps.
@@ -643,7 +645,7 @@ Current Go writer feature slice:
   its path accessors return absolute paths, while an absolute directory is used
   exactly as given; Go keeps it as given, so the OS
   resolves it against the working directory at each file operation;
-- high-level Go lifecycle callbacks report created, rotated, and
+- high-level Go lifecycle callbacks report created, archived, rotated, and
   retention-deleted journal paths; artifact-size callbacks include
   consumer-owned sidecar bytes in size-based retention decisions;
 - high-level Go `EntryOptions.SourceRealtimeUsec` injects
@@ -753,6 +755,34 @@ Current shared high-level directory writer API slice:
   `2^32 - 1`. Log rotates once on this error when the active file holds
   entries and retries the same entry; otherwise it returns the error with its
   clocks unchanged.
+- Both writers validate and filter all input fields before computing the
+  reservation, changing seal state or writing objects. Rejected fields never
+  contribute to the bound. The writers reserve the bound once, before the
+  first mutation. A full disk at this point returns an ordinary I/O error
+  and leaves the writer reusable. The declared arena MUST NOT exceed the
+  allocated file. The bound assumes new, uncompressed data. It can exceed
+  actual growth by several 8 MiB steps for repeated or compressed fields.
+- After ENTRY publication, optional array growth accounts for the current
+  aligned offset, the proposed array and one minimum array per remaining
+  normalized DATA link. An enlargement that cannot get space or would
+  exceed the ceiling falls back to four slots.
+- File creation and append-open reserve storage before mapping. Linux uses
+  `fallocate`, FreeBSD uses `posix_fallocate` and macOS uses `F_PREALLOCATE`
+  for new space. The Unix fallback writes zeros to new ranges and reads and
+  rewrites identical bytes in bounded chunks for existing ranges. Hole
+  reports alone cannot establish that blocks have storage. Failed reservation
+  preserves bytes and length but can change timestamps and block allocation.
+  Windows allocates when the size is set. Archiving newly created files on
+  Linux releases unused storage on a best-effort basis without changing bytes
+  or length. Reservation does not cover copy-on-write rewrites, device errors
+  or truncation by others. By user decision 2026-12-23 only Go turns the
+  resulting memory fault into `ErrWriterFailed`.
+- After safe creation failure, Log runs retention and retries creation once.
+  A completed outgoing archive gets `Rotated` on immediate success. On first
+  failure it gets `Archived` before any retention. Retention may delete it.
+  A successful retry emits `Created`. Both split events carry the rotation
+  reason. Report completed deletions even if later cleanup fails. An uncertain
+  creation still reports the completed archive and skips retention and retry.
 - Readers refuse header state values above ARCHIVED and sealed headers too
   short to hold `n_entry_arrays`, and ignore the 32-bit tail entry array hint
   when the declared arena ends above 4 GiB.
@@ -1691,6 +1721,11 @@ Historical/layout/compression support is shared with existing readers.
 Strict VerifyIndex/verify_index MUST certify full bidirectional native index
 membership before uncertain files are reused; the compatibility verifier remains
 separate. This offline check has graph-sized time and memory, not query-open cost.
+Go `VerifyIndex` MUST return `*VerificationError` only for damaged content.
+Operating-system errors and `ErrUnsupportedJournal` MUST come back as they are, so
+that a caller never discards a healthy file it could not read. A failed Go root
+inventory names the file in `*RootRetentionFileError` and marks it `Damaged` only
+when its header is invalid.
 Strict verification MUST bound every committed object by the declared arena,
 not just physical preallocation. Snapshot capture and append-open MUST reject
 declared extents that exclude their required objects before variable index

@@ -182,13 +182,17 @@ func TestAppendOpenMutationFailureClass(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	// The read-only descriptor passes header validation but cannot enter the
-	// writable mapping stage, which can resize a file before failing.
-	if w, err := newAppendWriter(path, f, Options{}, false); !errors.Is(err, ErrWriterFailed) {
+	// The read-only descriptor passes header validation, but the file can be
+	// neither resized nor mapped for writing. Nothing changed by then.
+	before := readFileForTest(t, path)
+	if w, err := newAppendWriter(path, f, Options{}, false); err == nil || errors.Is(err, ErrWriterFailed) {
 		if w != nil {
 			w.Close()
 		}
-		t.Fatalf("mapping-stage failure not classified as uncertain: %v", err)
+		t.Fatalf("mapping failure classified as uncertain: %v", err)
+	}
+	if !bytes.Equal(readFileForTest(t, path), before) {
+		t.Fatal("failed open changed the file")
 	}
 	_, err = OpenWithOptions(filepath.Join(t.TempDir(), "absent.journal"), Options{})
 	if !errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrWriterFailed) {

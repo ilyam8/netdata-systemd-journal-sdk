@@ -1,6 +1,6 @@
 # SOW Status
 
-Last updated: 2026-12-10
+Last updated: 2026-12-23
 
 ## Completed SDK query work
 
@@ -108,6 +108,14 @@ None.
   Needs a fix-choice decision at activation.
 
 ## Recently Closed Or Completed
+
+- SOW-0188 - Reserve Disk Space Before A Writer Changes A File: completed
+  2026-12-23. Both writers reserve storage before publication. Go also
+  survives a mapped fault and uses less heap for strict verification.
+  Pre-merge corrections cover array sizing, existing sparse files, rotation
+  event order, Rust field prevalidation and Go query reader cleanup on a
+  mapped fault during FIELD enumeration. Two related Windows items wait
+  for a user decision.
 
 - SOW-0163 - v0.11.0 Release Preparation: completed 2026-12-10 in the release
   PR. Bumps Rust metadata and install examples to `0.11.0`, replaces

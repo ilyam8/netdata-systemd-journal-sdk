@@ -181,12 +181,13 @@ func TestWriterSyncFailureBlocksMutation(t *testing.T) {
 	}
 }
 
-func TestLogCreateFailureBlocksTruncatingRetry(t *testing.T) {
-	old := newWriterArena
-	defer func() { newWriterArena = old }()
+func TestLogUnremovableCreateFailureBlocksTruncatingRetry(t *testing.T) {
+	oldArena, oldRemove := newWriterArena, removeJournalFile
+	defer func() { newWriterArena, removeJournalFile = oldArena, oldRemove }()
 	newWriterArena = func(*os.File, uint64) (*mappedArena, error) {
 		return nil, errors.New("arena mapping failure")
 	}
+	removeJournalFile = func(string) error { return errors.New("remove failure") }
 	l, _ := newTestLog(t, LogConfig{Options: testOptions(), Source: "system", StrictSystemdNaming: true})
 	if err := l.Append([]Field{StringField("MESSAGE", "first")}, EntryOptions{MonotonicUsec: 1}); !errors.Is(err, ErrWriterFailed) {
 		t.Fatalf("first Append = %v", err)

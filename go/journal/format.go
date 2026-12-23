@@ -109,6 +109,9 @@ const (
 
 	// HEADER_COMPATIBLE_TAIL_ENTRY_BOOT_ID - set for new files (v260+)
 	compatibleTailEntryBootID = 1 << 1
+
+	// Newer systemd versions can add compatible flags; these are all of v260.
+	knownCompatibleFlags = compatibleSealed | compatibleTailEntryBootID | compatibleSealedContinuous
 )
 
 // systemd's VALID_REALTIME and VALID_MONOTONIC bound (journal-file.h).
@@ -145,6 +148,7 @@ const (
 var (
 	errInvalidJournal     = errors.New("invalid journal file")
 	errUnsupportedJournal = errors.New("unsupported journal file")
+	errArenaFault         = errors.New("memory fault in the mapped journal file: no space, device error or truncated file")
 	// errRefusedHeader marks the headers every open refuses. It stays an
 	// invalid-journal error, but Log sets such an active file aside as journald
 	// does for -EBADMSG (journal-file-util.c journal_file_open_reliably).
