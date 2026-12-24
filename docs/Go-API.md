@@ -21,8 +21,9 @@ It changes behavior:
   that a reservation cannot prevent, on copy-on-write file systems or a failing
   disk, becomes an error that wraps `ErrWriterFailed`. See
   [[Writer-APIs|Writer APIs]], Full Disks.
-- An active file occupies its whole size on disk, at least 8 MiB, instead of
-  being sparse. On Linux, archiving returns the unused end of the file.
+- An active file occupies its whole size on disk instead of being sparse; a
+  newly created file takes at least 8 MiB. On Linux, archiving a file that the
+  same writer created returns its unused end.
 - `LogLifecycleArchived` is no longer limited to root retention. If the first
   attempt to create the next file fails during rotation, `Log` reports
   `LogLifecycleArchived` for the outgoing file, and a successful retry reports

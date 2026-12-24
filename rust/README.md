@@ -583,8 +583,9 @@ It changes behavior:
   ending the process with SIGBUS, and the same writer works again once there is
   space. Copy-on-write file systems and failing disks can still fault; Rust does
   not catch that. See [Writer APIs](../docs/Writer-APIs.md), Full Disks.
-- An active file occupies its whole size on disk, at least 8 MiB, instead of
-  being sparse. On Linux, archiving returns the unused end of the file.
+- An active file occupies its whole size on disk instead of being sparse; a
+  newly created file takes at least 8 MiB. On Linux, archiving a file that the
+  same writer created returns its unused end.
 - `LogLifecycleEvent::Archived` is no longer limited to root retention. If the
   first attempt to create the next file fails during rotation, `Log` reports
   `Archived` for the outgoing file, and a successful retry reports `Created`,
