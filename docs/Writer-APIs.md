@@ -26,7 +26,7 @@ It handles:
 - rotation by entry count, file size, or file duration;
 - retention by file count, byte envelope, or age;
 - retention on open and on demand;
-- lifecycle events for created, rotated, and retained-deleted files.
+- lifecycle events for created, archived, rotated, and retained-deleted files.
 
 Directory writers store files below `<directory>/<machine-id>/`. They are
 single-writer objects; callers must serialize method calls on one instance.
@@ -109,6 +109,54 @@ The directory writer rotates once on this error and writes the entry to the new
 file; an entry that does not fit an empty file is refused and its clocks do not
 move.
 
+## Full Disks
+
+Unreleased source builds take the disk space of an entry before they write any
+of it. Up to `0.11.0` a growing file got its size but no storage, so on Unix an
+append on a full disk wrote to a mapped block that the file system could not
+provide, and the kernel ended the process with SIGBUS.
+
+- An append that cannot get its space returns the I/O error of the operating
+  system: in Go, `errors.Is(err, syscall.ENOSPC)` on Unix; in Rust,
+  `JournalError::Io`, which `Log` wraps as `WriterError::Journal`. Nothing is
+  written and the writer stays usable, so the same append succeeds once there is
+  space again.
+- A new file that cannot get its first allocation is removed again. The
+  directory writer then applies its retention and tries once more, because its
+  own old files may hold the space. A rotation that succeeds immediately
+  reports `Rotated`. If the first attempt fails, the writer reports `Archived`
+  before retention can delete that archive. A successful retry reports
+  `Created`. Both events carry the rotation reason. If the retry also fails
+  safely, a later append can create the next file.
+- If a failed initialization leaves an uncertain file behind, the writer stops.
+  It reports any completed archive and skips further cleanup and retries.
+- Opening an existing file for append reserves storage before mapping it.
+  A reservation failure preserves file contents and length. It may change
+  timestamps or allocate some of the missing blocks.
+
+The arena grows in 8 MiB steps. The initial estimate uses uncompressed field
+sizes and assumes new objects. Repeated or compressible fields can therefore
+reserve several extra steps. When an index array grows, the writer counts
+only the new array and the links still to be written. On Linux, archiving a
+newly created file tries to return unused blocks while preserving its length
+and bytes.
+
+Linux uses `fallocate`, FreeBSD uses `posix_fallocate`, and macOS uses
+`F_PREALLOCATE` for new space. Where native reservation is unavailable, the
+Unix writer fills new space with zeros. For existing space it reads each
+chunk and writes the same bytes back, including zeros from holes. This
+requires a full read and write on append-open on macOS and other systems
+without native reservation for existing files. In a local macOS check,
+opening a 24 MiB journal averaged about 4 ms with the fallback, up from
+0.12 ms with hole probing. This cost applies at reopen. On Windows,
+extending the file allocates the space.
+
+Reserved space is not a guarantee on copy-on-write file systems such as Btrfs
+and ZFS: they need new blocks to rewrite old ones, so a full disk can still
+fault a write in the mapping, as can a device error or a file that someone else
+truncates. The Go writer turns such a fault into an error that wraps
+`ErrWriterFailed`, and the process goes on. The Rust writer does not catch it.
+
 ## Uncertain Failures And Reopen
 
 A mutating append, sync or archive failure poisons the writer. Further mutation
@@ -173,6 +221,11 @@ avoidable work.
 | `JOURNALD` | `FieldNamePolicy::Journald` | `FieldNamePolicyJournald` | trusted journald-like producer | intended friendly |
 | `RAW` | `FieldNamePolicy::Raw` | `FieldNamePolicyRaw` | file-format-level tools and tests | not guaranteed |
 | `JOURNAL-APP` | `FieldNamePolicy::JournalApp` | `FieldNamePolicyJournalApp` | untrusted app input under journald rules | intended friendly |
+
+Both writers apply field policy before reserving space or advancing seals.
+A raw item needs a nonempty key followed by an equals sign in every mode.
+JOURNAL-APP drops invalid or protected names and rejects an entry with no
+accepted fields. Dropped fields consume no reservation.
 
 Producer-specific remapping does not belong in the SDK. Transform fields before
 calling the writer.

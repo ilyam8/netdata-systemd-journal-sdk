@@ -38,12 +38,22 @@ func (a *mappedArena) remap(size uint64) error {
 	if err := checkArenaSize(size); err != nil {
 		return err
 	}
+	if err := reserveSpace(a.file, a.size, size); err != nil {
+		return err
+	}
+	return a.mapFile(size)
+}
+
+// mapFile sets the size of the file; there is no mapping here.
+func (a *mappedArena) mapFile(size uint64) error {
 	if err := a.file.Truncate(int64(size)); err != nil {
 		return err
 	}
 	a.size = size
 	return nil
 }
+
+func (a *mappedArena) contains(uintptr) bool { return false }
 
 func (a *mappedArena) checkBounds(offset, size uint64) error {
 	end, ok := checkedAdd(offset, size)

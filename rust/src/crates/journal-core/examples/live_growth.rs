@@ -67,7 +67,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut payload = b"MESSAGE=".to_vec();
     payload.resize(9 * 1024 * 1024, b'x');
     let fields = std::iter::once(EntryField::raw(&payload)).chain(std::iter::from_fn(|| {
-        // The previous field is prepared, but its ENTRY has not been published.
+        // The writer reads every field before it changes the file.
         checkpoint("prepared", 1);
         None
     }));

@@ -16,7 +16,6 @@ const (
 )
 
 type graphDataObject struct {
-	fieldName              string
 	hash                   uint64
 	nextHashOffset         uint64
 	nextFieldOffset        uint64
@@ -28,7 +27,7 @@ type graphDataObject struct {
 }
 
 type graphFieldObject struct {
-	name                                 string
+	name                                 uint32 // strict verification only
 	hash, nextHashOffset, headDataOffset uint64
 }
 
@@ -62,11 +61,15 @@ type graphVerifier struct {
 	arenaEnd            uint64
 	compacted           bool
 	spans               map[uint64]objectHeader
-	order               []uint64
+	nObjects            uint64
+	lastObject          uint64
 	dataObjects         map[uint64]graphDataObject
 	fieldObjects        map[uint64]graphFieldObject
 	entryObjects        map[uint64]graphEntryObject
 	entryArrays         map[uint64]graphEntryArray
+	headEntry           graphEntryObject
+	tailEntry           graphEntryObject
+	tailEntryOffset     uint64
 	counts              map[uint8]uint64
 	mainEntryArrayFound bool
 	strict              *indexGraphState
@@ -87,11 +90,12 @@ func verifyObjectGraphMode(source verifyByteSource, strict *indexGraphState) err
 		entryArrays:  make(map[uint64]graphEntryArray),
 		counts:       make(map[uint8]uint64),
 	}
-	if strict != nil {
-		v.spans = nil
-	}
 	if err := v.readHeader(); err != nil {
 		return err
+	}
+	if strict != nil {
+		v.spans = nil
+		strict.reset(v.arenaEnd, v.header.nData)
 	}
 	if err := v.walkObjects(); err != nil {
 		return err
@@ -314,7 +318,8 @@ func (v *graphVerifier) recordObject(offset uint64, obj objectHeader) {
 	if v.spans != nil {
 		v.spans[offset] = obj
 	}
-	v.order = append(v.order, offset)
+	v.nObjects++
+	v.lastObject = offset
 	v.counts[obj.typ]++
 }
 
@@ -357,6 +362,10 @@ func (v *graphVerifier) updateEntryWalkState(offset uint64, entry graphEntryObje
 	if state.entrySeqnumSet && state.entrySeqnum >= entry.seqnum {
 		return fmt.Errorf("entry seqnum out of sync at offset %d", offset)
 	}
+	if !state.entrySeqnumSet {
+		v.headEntry = entry
+	}
+	v.tailEntry, v.tailEntryOffset = entry, offset
 	state.entrySeqnum = entry.seqnum
 	state.entrySeqnumSet = true
 	if state.entryMonotonicSet && entry.bootID == state.entryBootID && state.entryMonotonic > entry.monotonic {
@@ -408,7 +417,7 @@ func (v *graphVerifier) processTagObject(offset uint64, obj objectHeader, state 
 }
 
 func (v *graphVerifier) validateWalkResult(tail uint64, state graphWalkState) error {
-	if len(v.order) == 0 || v.order[len(v.order)-1] != tail {
+	if v.nObjects == 0 || v.lastObject != tail {
 		return fmt.Errorf("tail_object_offset does not point to walked tail")
 	}
 	if state.entrySeqnumSet && state.entrySeqnum != v.header.tailEntrySeqnum {
@@ -458,10 +467,8 @@ func (v *graphVerifier) parseData(offset uint64, obj objectHeader) error {
 		if eq <= 0 {
 			return fmt.Errorf("DATA %d has no field name", offset)
 		}
-		data.fieldName = v.strict.internName(hashPayload[:eq])
-		if err := v.indexUniqueData(offset, hashPayload); err != nil {
-			return err
-		}
+		v.strict.addData(offset, data, hashPayload[:eq])
+		return nil
 	}
 	v.dataObjects[offset] = data
 	return nil
@@ -583,7 +590,7 @@ func (v *graphVerifier) parseField(offset uint64, obj objectHeader) error {
 	}
 	field := graphFieldObject{hash: storedHash, nextHashOffset: nextHashOffset, headDataOffset: headDataOffset}
 	if v.strict != nil {
-		field.name = v.strict.internName(payload)
+		field.name = v.strict.nameNumber(payload)
 	}
 	v.fieldObjects[offset] = field
 	return nil
@@ -604,6 +611,10 @@ func (v *graphVerifier) parseEntry(offset uint64, obj objectHeader) (graphEntryO
 	entry.items, err = v.readEntryItems(offset, obj.size, itemSize)
 	if err != nil {
 		return graphEntryObject{}, err
+	}
+	if v.strict != nil {
+		v.strict.entries.add(offset)
+		return entry, nil
 	}
 	v.entryObjects[offset] = entry
 	return entry, nil
@@ -773,13 +784,17 @@ func (v *graphVerifier) parseEntryArray(offset uint64, obj objectHeader) error {
 		}
 		array.items = append(array.items, item)
 	}
+	if v.strict != nil {
+		v.strict.arrays.add(offset)
+		return nil
+	}
 	v.entryArrays[offset] = array
 	return nil
 }
 
 func (v *graphVerifier) validateHeaderCounts() error {
 	expected := map[string]uint64{
-		"n_objects":      uint64(len(v.order)),
+		"n_objects":      v.nObjects,
 		"n_entries":      v.counts[objectTypeEntry],
 		"n_data":         v.counts[objectTypeData],
 		"n_fields":       v.counts[objectTypeField],
@@ -821,7 +836,7 @@ func (v *graphVerifier) validateMainEntryArrayPresence() error {
 }
 
 func (v *graphVerifier) validateTailMetadata() error {
-	if len(v.entryObjects) == 0 {
+	if v.counts[objectTypeEntry] == 0 {
 		if v.header.nEntries != 0 {
 			return fmt.Errorf("entries recorded but no ENTRY objects found")
 		}
@@ -830,41 +845,15 @@ func (v *graphVerifier) validateTailMetadata() error {
 		}
 		return nil
 	}
-	headOffset, tailOffset, head, tail, err := v.headTailEntries()
-	if err != nil {
+	// The walk accepts only increasing sequence numbers, so the first ENTRY of
+	// the file is the head and the last one the tail.
+	if err := v.validateHeadTailEntries(v.headEntry, v.tailEntry); err != nil {
 		return err
 	}
-	if err := v.validateHeadTailEntries(head, tail); err != nil {
-		return err
-	}
-	if verifySourceHasHeaderField(v.source, v.header.headerSize, 272) && v.header.tailEntryOffset != tailOffset {
+	if verifySourceHasHeaderField(v.source, v.header.headerSize, 272) && v.header.tailEntryOffset != v.tailEntryOffset {
 		return fmt.Errorf("tail_entry_offset mismatch")
 	}
-	if headOffset == 0 {
-		return fmt.Errorf("head entry offset is zero")
-	}
 	return nil
-}
-
-func (v *graphVerifier) headTailEntries() (uint64, uint64, graphEntryObject, graphEntryObject, error) {
-	var headOffset, tailOffset uint64
-	var head, tail graphEntryObject
-	for offset, entry := range v.entryObjects {
-		if v.strict != nil {
-			if err := v.strict.ctx.Err(); err != nil {
-				return 0, 0, head, tail, err
-			}
-		}
-		if headOffset == 0 || entry.seqnum < head.seqnum {
-			headOffset = offset
-			head = entry
-		}
-		if tailOffset == 0 || entry.seqnum > tail.seqnum {
-			tailOffset = offset
-			tail = entry
-		}
-	}
-	return headOffset, tailOffset, head, tail, nil
 }
 
 func (v *graphVerifier) validateHeadTailEntries(head, tail graphEntryObject) error {

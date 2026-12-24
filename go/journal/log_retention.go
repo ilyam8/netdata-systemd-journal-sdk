@@ -55,12 +55,11 @@ func (l *Log) enforceRetention(protectedPath string) error {
 	if err != nil {
 		return err
 	}
-	if err := l.enforceRetentionLimits(&run); err != nil {
-		return err
+	err = l.enforceRetentionLimits(&run)
+	if err == nil {
+		err = syncJournalDirectory(l.machineDir)
 	}
-	if err := syncJournalDirectory(l.machineDir); err != nil {
-		return err
-	}
+	// A later unlink or directory sync failure cannot undo earlier deletions.
 	if len(run.deletedPaths) > 0 {
 		l.emitLifecycle(LogLifecycleEvent{
 			Type:         LogLifecycleDeleted,
@@ -68,7 +67,7 @@ func (l *Log) enforceRetention(protectedPath string) error {
 			DeletedPaths: run.deletedPaths,
 		})
 	}
-	return nil
+	return err
 }
 
 func (l *Log) newRetentionRun(protectedPath string) (retentionRun, error) {

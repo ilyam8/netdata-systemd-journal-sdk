@@ -37,11 +37,11 @@ func TestLiveReadersDuringWriterArenaGrowth(t *testing.T) {
 			var during *Reader
 			// Append and AppendRaw use this lazy payload path. Observe immediately
 			// after the large DATA object, before the next ENTRY is published.
-			err = w.appendPayloads(2, func(i int) uint64 {
+			err = w.appendPayloads(2, func(i int) (uint64, uint64) {
 				if i == 0 {
-					return uint64(len(payload))
+					return uint64(len("MESSAGE")), uint64(len(payload))
 				}
-				return uint64(len("ACTION=growth"))
+				return uint64(len("ACTION")), uint64(len("ACTION=growth"))
 			}, func(i int) []byte {
 				if i == 0 {
 					return payload

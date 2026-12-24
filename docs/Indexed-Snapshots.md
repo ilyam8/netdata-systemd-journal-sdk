@@ -158,12 +158,21 @@ arena while still preparing the next entry. Such readers can read already
 committed entries during that growth window. This tolerance does not apply to
 indexed snapshot capture, strict verification or opening a writer for append.
 
+In unreleased source builds, Go `VerifyIndex` returns a `*VerificationError` only
+when the content of the file is damaged. An error of the operating system, such
+as a missing permission or a device error, and `ErrUnsupportedJournal` for a
+format this version does not know come back as they are: they do not show that the
+file is damaged, so do not discard the file because of them.
+
 It does not authenticate sealed TAGs; use the existing keyed verifier for that.
 `VerifyFile`/`verify_file` retain their compatibility-oriented tolerance and do
 not establish this stronger recovery guarantee.
 
-Strict verification is an offline operation, not query-open work. It retains a
-graph-sized working set; it is not constant-memory. Applications may avoid
+Strict verification is an offline operation, not query-open work. It is not
+constant-memory. In unreleased source builds, Go `VerifyIndex` holds about a sixth
+of the file size, plus 40 bytes for each DATA object that several entries use: a
+200 MB file with 416,000 entries takes about 50 MB instead of 900 MB. Rust
+`verify_index` retains a working set of the size of the graph. Applications may avoid
 re-verifying known finalized archives only with a documented provenance policy:
 fixed writer lifecycle, successful archive file sync, distinct active/archive
 names, and no external mutation. A schema marker alone is not proof of index

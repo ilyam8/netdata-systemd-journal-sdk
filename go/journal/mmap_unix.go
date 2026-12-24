@@ -3,6 +3,7 @@
 package journal
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"syscall"
@@ -37,6 +38,8 @@ func checkArenaSize(size uint64) error {
 	return nil
 }
 
+// remap grows the file and its mapping together. It changes nothing when it
+// fails: the space is reserved first, and the old mapping goes last.
 func (a *mappedArena) remap(size uint64) error {
 	if size == a.size && len(a.data) > 0 {
 		return nil
@@ -44,32 +47,51 @@ func (a *mappedArena) remap(size uint64) error {
 	if err := checkArenaSize(size); err != nil {
 		return err
 	}
-	if len(a.data) > 0 {
-		if err := syscall.Munmap(a.data); err != nil {
-			return err
-		}
-		a.data = nil
-		a.size = 0
+	if err := reserveSpace(a.file, a.size, size); err != nil {
+		return err
 	}
+	return a.mapFile(size)
+}
+
+// mapFile sets the size of the file and maps it, without reserving space.
+func (a *mappedArena) mapFile(size uint64) error {
 	if err := a.file.Truncate(int64(size)); err != nil {
 		return err
 	}
-	if size == 0 {
-		return nil
+	var data []byte
+	if size > 0 {
+		var err error
+		data, err = syscall.Mmap(
+			int(a.file.Fd()),
+			0,
+			int(size),
+			syscall.PROT_READ|syscall.PROT_WRITE,
+			syscall.MAP_SHARED,
+		)
+		if err != nil {
+			if a.size > 0 {
+				err = errors.Join(err, a.file.Truncate(int64(a.size)))
+			}
+			return err
+		}
 	}
-	data, err := syscall.Mmap(
-		int(a.file.Fd()),
-		0,
-		int(size),
-		syscall.PROT_READ|syscall.PROT_WRITE,
-		syscall.MAP_SHARED,
-	)
-	if err != nil {
-		return err
-	}
+	old := a.data
 	a.data = data
 	a.size = size
+	if len(old) > 0 {
+		// The new mapping is complete; failing here would only hide that.
+		_ = syscall.Munmap(old)
+	}
 	return nil
+}
+
+// contains reports whether an address lies in the mapping.
+func (a *mappedArena) contains(addr uintptr) bool {
+	if a == nil || len(a.data) == 0 {
+		return false
+	}
+	start := uintptr(unsafe.Pointer(&a.data[0]))
+	return addr >= start && addr-start < uintptr(len(a.data))
 }
 
 func (a *mappedArena) bytesAt(offset, size uint64) ([]byte, error) {

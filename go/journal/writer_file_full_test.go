@@ -28,8 +28,8 @@ func TestAppendRefusesEntryThatCouldReachFourGiB(t *testing.T) {
 				t.Fatal(err)
 			}
 			fields := []Field{StringField("MESSAGE", "second")}
-			bound := w.boundEntryGrowth(len(fields), func(i int) uint64 {
-				return uint64(len(fields[i].Name) + 1 + len(fields[i].Value))
+			bound := w.boundEntryGrowth(len(fields), func(i int) (uint64, uint64) {
+				return uint64(len(fields[i].Name)), uint64(len(fields[i].Name) + 1 + len(fields[i].Value))
 			}, 0)
 			before := readFileForTest(t, path)
 			appendOffset := w.appendOffset
@@ -51,28 +51,31 @@ func TestAppendRefusesEntryThatCouldReachFourGiB(t *testing.T) {
 }
 
 func TestEntryArraysStopDoublingNearTheCeiling(t *testing.T) {
-	w, err := Create(filepath.Join(t.TempDir(), "arrays.journal"), testOptions())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer w.Close()
-	w.entryGrowthBound = 4096
-	w.appendOffset = 1 << 20
-	if got := w.entryArrayCapacity(1 << 10); got != 1<<10 {
-		t.Fatalf("far from the ceiling: capacity = %d, want %d", got, 1<<10)
-	}
-	// Room for the reserved growth plus 1023 items, not 1024.
-	w.appendOffset = journalAppendCeiling - w.entryGrowthBound - align8(offsetArrayObjectHeaderSize+1023*regularOffsetArrayItemSize)
-	if got := w.entryArrayCapacity(1023); got != 1023 {
-		t.Fatalf("exact fit: capacity = %d, want 1023", got)
-	}
-	if got := w.entryArrayCapacity(1024); got != 4 {
-		t.Fatalf("near the ceiling: capacity = %d, want 4", got)
-	}
-	// Outside an append no reservation applies.
-	w.entryGrowthBound = 0
-	if got := w.entryArrayCapacity(1024); got != 1024 {
-		t.Fatalf("outside an append: capacity = %d, want 1024", got)
+	for _, compact := range []bool{false, true} {
+		t.Run(fmt.Sprintf("compact=%v", compact), func(t *testing.T) {
+			opts := testOptions()
+			opts.Compact = compact
+			w, err := Create(filepath.Join(t.TempDir(), "arrays.journal"), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer w.Close()
+			// Only the arithmetic is under test. Pretend the full arena exists.
+			arenaSize, offset := w.header.arenaSize, w.appendOffset
+			defer func() { w.header.arenaSize, w.appendOffset = arenaSize, offset }()
+			w.header.arenaSize = journalAppendCeiling - headerSize
+			for _, remaining := range []uint64{2, 1, 0} {
+				w.remainingDataLinks = remaining
+				w.appendOffset = journalAppendCeiling - w.entryArrayBytes(1024) - remaining*w.entryArrayBytes(4)
+				if got := w.entryArrayCapacity(1024); got != 1024 {
+					t.Fatalf("remaining=%d exact fit: capacity %d", remaining, got)
+				}
+				w.appendOffset++
+				if got := w.entryArrayCapacity(1024); got != 4 {
+					t.Fatalf("remaining=%d past limit: capacity %d", remaining, got)
+				}
+			}
+		})
 	}
 }
 

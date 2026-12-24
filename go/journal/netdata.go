@@ -1021,11 +1021,18 @@ func (f NetdataJournalFunction) exploreFiles(files []netdataSelectedJournalFile,
 		if shouldStopBeforeFile(&combined, deadline, options) {
 			break
 		}
-		stop, err := f.exploreSelectedFile(file, index, totalFiles, started, request, deadline, options, pageWindow, samplingState, &combined)
-		if err != nil {
-			return combined, err
+		progress := netdataProgressContext{CurrentFile: index + 1, TotalFiles: totalFiles, Started: started}
+		reader, ok := f.openExplorerFile(file.Path, options, progress, &combined)
+		if ok {
+			stop, err := f.exploreSelectedFile(reader, file, progress, request, deadline, options, pageWindow, samplingState, &combined)
+			if err != nil {
+				return combined, err
+			}
+			if stop {
+				break
+			}
 		}
-		if stop || canStopNetdataFileLoop(combined, request, files, index+1) {
+		if canStopNetdataFileLoop(combined, request, files, index+1) {
 			break
 		}
 	}
@@ -1035,17 +1042,24 @@ func (f NetdataJournalFunction) exploreFiles(files []netdataSelectedJournalFile,
 	return combined, nil
 }
 
-func (f NetdataJournalFunction) exploreSelectedFile(file netdataSelectedJournalFile, index, totalFiles int, started time.Time, request netdataRequest, deadline *time.Time, options NetdataFunctionRunOptions, pageWindow *netdataPageWindow, samplingState *explorerSamplingState, combined *netdataCombinedResult) (bool, error) {
-	progress := netdataProgressContext{CurrentFile: index + 1, TotalFiles: totalFiles, Started: started}
-	reader, ok := f.openExplorerFile(file.Path, request, options, progress, combined)
-	if !ok {
-		return false, nil
-	}
-	fileQuery := request.fileQuery(totalFiles, reader.Header(), file.Order)
+func (f NetdataJournalFunction) exploreSelectedFile(
+	reader *Reader, file netdataSelectedJournalFile, progress netdataProgressContext,
+	request netdataRequest, deadline *time.Time, options NetdataFunctionRunOptions,
+	pageWindow *netdataPageWindow, samplingState *explorerSamplingState, combined *netdataCombinedResult,
+) (bool, error) {
+	closed := false
+	defer func() {
+		if !closed { // a panic, such as a memory fault that the caller recovers
+			_ = reader.Close()
+		}
+	}()
+	f.addExplorerColumnFields(file.Path, request, reader, combined)
+	fileQuery := request.fileQuery(progress.TotalFiles, reader.Header(), file.Order)
 	control := configureNetdataExplorerControl(request, file.Order, deadline, options, progress, pageWindow, samplingState, combined)
 	result, err := reader.exploreCursorRows(fileQuery, f.Config.ExplorerStrategy, control)
 	stopReason := control.StopReason()
 	closeErr := reader.Close()
+	closed = true
 	if err != nil {
 		combined.SkippedFiles++
 		combined.FileErrors = append(combined.FileErrors, fmt.Sprintf("%s: %v", file.Path, err))
@@ -1062,7 +1076,7 @@ func (f NetdataJournalFunction) exploreSelectedFile(file netdataSelectedJournalF
 	return applyExplorerStopReason(stopReason, options, combined), nil
 }
 
-func (f NetdataJournalFunction) openExplorerFile(path string, request netdataRequest, options NetdataFunctionRunOptions, progress netdataProgressContext, combined *netdataCombinedResult) (*Reader, bool) {
+func (f NetdataJournalFunction) openExplorerFile(path string, options NetdataFunctionRunOptions, progress netdataProgressContext, combined *netdataCombinedResult) (*Reader, bool) {
 	reader, err := OpenFileWithOptions(path, f.Config.ReaderOptions)
 	if err != nil {
 		combined.SkippedFiles++
@@ -1072,7 +1086,6 @@ func (f NetdataJournalFunction) openExplorerFile(path string, request netdataReq
 	}
 	combined.MatchedFiles++
 	combined.MatchedPaths = append(combined.MatchedPaths, path)
-	f.addExplorerColumnFields(path, request, reader, combined)
 	return reader, true
 }
 
@@ -2651,37 +2664,41 @@ func collectBootFirstRealtime(paths []string, readerOptions ReaderOptions, neede
 	if len(neededBootIDs) == 0 {
 		return out
 	}
-	bootField := []byte("_BOOT_ID")
 	for _, path := range paths {
-		reader, err := openFileWithOptions(path, readerOptions, false)
-		if err != nil {
-			continue
-		}
-		_ = reader.visitFieldDataObjects(bootField, func(_ uint64, header dataHeader, payload []byte) error {
-			field, bootID, ok := splitRawPayload(payload)
-			if !ok || !bytes.Equal(field, bootField) {
-				return nil
-			}
-			key := string(bootID)
-			if _, ok := neededBootIDs[key]; !ok {
-				return nil
-			}
-			entryOffset, ok, err := reader.firstDataEntryOffset(header)
-			if err != nil || !ok {
-				return err
-			}
-			entryHeader, err := reader.readEntryHeaderAt(entryOffset)
-			if err != nil {
-				return err
-			}
-			if existing, ok := out[key]; !ok || entryHeader.realtime < existing {
-				out[key] = entryHeader.realtime
-			}
-			return nil
-		})
-		_ = reader.Close()
+		addBootFirstRealtime(out, path, readerOptions, neededBootIDs)
 	}
 	return out
+}
+
+func addBootFirstRealtime(out map[string]uint64, path string, readerOptions ReaderOptions, neededBootIDs map[string]struct{}) {
+	reader, err := openFileWithOptions(path, readerOptions, false)
+	if err != nil {
+		return
+	}
+	defer reader.Close()
+	bootField := []byte("_BOOT_ID")
+	_ = reader.visitFieldDataObjects(bootField, func(_ uint64, header dataHeader, payload []byte) error {
+		field, bootID, ok := splitRawPayload(payload)
+		if !ok || !bytes.Equal(field, bootField) {
+			return nil
+		}
+		key := string(bootID)
+		if _, ok := neededBootIDs[key]; !ok {
+			return nil
+		}
+		entryOffset, ok, err := reader.firstDataEntryOffset(header)
+		if err != nil || !ok {
+			return err
+		}
+		entryHeader, err := reader.readEntryHeaderAt(entryOffset)
+		if err != nil {
+			return err
+		}
+		if existing, ok := out[key]; !ok || entryHeader.realtime < existing {
+			out[key] = entryHeader.realtime
+		}
+		return nil
+	})
 }
 
 func responseBootIDs(columnOrder []string, rows []netdataLocatedRow, facets map[string]map[string]uint64, histogram *ExplorerHistogram) map[string]struct{} {

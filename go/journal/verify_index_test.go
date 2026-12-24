@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -306,6 +307,106 @@ func TestVerifyIndexCancellationDuringWalk(t *testing.T) {
 	ctx := &verifyIndexCancelContext{Context: context.Background(), checks: 1000}
 	if err := VerifyIndex(ctx, path); !errors.Is(err, context.Canceled) {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// heapPeakContext measures the live heap at regular points of the verification.
+type heapPeakContext struct {
+	context.Context
+	checks int
+	peak   uint64
+}
+
+func liveHeap() uint64 {
+	var stats runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&stats)
+	return stats.HeapAlloc
+}
+
+func (c *heapPeakContext) Err() error {
+	if c.checks++; c.checks%1_000_000 == 0 {
+		c.peak = max(c.peak, liveHeap())
+	}
+	return nil
+}
+
+// A process can verify a large file at its start, right after it was killed for
+// its memory use.
+func TestVerifyIndexMemoryIsSmallerThanTheFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "large.journal")
+	opts := testOptions()
+	opts.Compact = true
+	w, err := Create(path, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 40_000; i++ {
+		row := [][]byte{[]byte("COMMON=value"), []byte(fmt.Sprintf("MESSAGE=event %d", i)), []byte(fmt.Sprintf("COUNTER=%d", i)), []byte(fmt.Sprintf("FEW=%d", i%100))}
+		if err := w.AppendRaw(row, testEntryOptions(uint64(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	size := w.CurrentSize()
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	w = nil
+	before := liveHeap()
+	ctx := &heapPeakContext{Context: context.Background()}
+	if err := VerifyIndex(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	if ctx.peak == 0 {
+		t.Fatal("the heap was not measured")
+	}
+	const fixed = indexVerifyPages*indexVerifyPageSize + 2*indexVerifyWindowSize + 512*1024
+	if used := ctx.peak - min(before, ctx.peak); used > size/6+fixed {
+		t.Fatalf("verification of %d bytes holds %d bytes", size, used)
+	}
+}
+
+// Different payloads can share a bucket, and even a hash.
+func TestVerifyIndexAcceptsDifferentPayloadsInOneChain(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "one-bucket.journal")
+	opts := testOptions()
+	opts.DataHashTableBuckets, opts.FieldHashTableBuckets = 1, 1
+	w, err := Create(path, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 50; i++ {
+		if err := w.Append([]Field{StringField("COMMON", "value"), StringField("MESSAGE", strconv.Itoa(i))}, testEntryOptions(uint64(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyIndex(context.Background(), path); err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := openFileWithPolicy(path, DefaultReaderOptions(), false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	source := &indexVerifySource{reader: r, ctx: context.Background()}
+	v := &graphVerifier{source: source, strict: &indexGraphState{ctx: context.Background(), source: source}}
+	if err := v.readHeader(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var chain []hashChainMember
+	for _, offset := range verifyIndexObjects(b, objectTypeData) {
+		chain = append(chain, hashChainMember{hash: 1, offset: offset})
+	}
+	if err := v.validateIndexUniqueData(chain); err != nil {
+		t.Fatalf("colliding hashes of different payloads: %v", err)
 	}
 }
 
