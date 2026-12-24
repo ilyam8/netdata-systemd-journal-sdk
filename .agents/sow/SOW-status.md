@@ -77,6 +77,9 @@ None.
 - SOW-0125 - Netdata Filter Operators Gap Analysis: feature analysis; needs
   semantic decisions before implementation.
 - SOW-0162 - Publishable C Reader Crate: new, 2026-10-31.
+- SOW-0190 - v0.12.0 Publication: open; activates after the SOW-0189
+  preparation PR merges. Publishes the crates, pushes the paired tags and
+  covers the Netdata update, including netflow `Archived` handling.
 - SOW-0164 - Netdata SDK-Exclusive Adoption And Vendored Journal Removal:
   supersedes SOW-0049 and SOW-0050. libsystemd stays where available; the SDK
   replaces the vendored reader, with verified feature parity (2026-11-03).
@@ -105,6 +108,10 @@ None.
   Needs a fix-choice decision at activation.
 
 ## Recently Closed Or Completed
+
+- SOW-0189 - v0.12.0 Release Preparation: completed 2026-12-24 in the release
+  PR. Versions, install examples and upgrade notes for the SOW-0188 full-disk
+  work; publication is SOW-0190.
 
 - SOW-0188 - Reserve Disk Space Before A Writer Changes A File: completed
   2026-12-23. Both writers reserve storage before publication. Go also

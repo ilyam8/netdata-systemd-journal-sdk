@@ -7,8 +7,34 @@ Install the Go submodule:
 
 <!-- illustrative-only: registry install command -->
 ```sh
-go get github.com/netdata/systemd-journal-sdk/go@v0.11.0
+go get github.com/netdata/systemd-journal-sdk/go@v0.12.0
 ```
+
+Upgrading from Go `v0.11.x`: `v0.12.0` only adds to the API
+(`RootRetentionFileError`), so code that builds against `v0.11.x` still builds.
+It changes behavior:
+
+- Writers reserve disk space before they change a file. On a full disk an
+  append, creation or append-open returns the error of the operating system
+  (`errors.Is(err, syscall.ENOSPC)` on Unix) instead of ending the process with
+  SIGBUS, and the same writer works again once there is space. A memory fault
+  that a reservation cannot prevent, on copy-on-write file systems or a failing
+  disk, becomes an error that wraps `ErrWriterFailed`. See
+  [[Writer-APIs|Writer APIs]], Full Disks.
+- An active file occupies its whole size on disk instead of being sparse; a
+  newly created file takes at least 8 MiB. On Linux, archiving a file that the
+  same writer created returns its unused end.
+- `LogLifecycleArchived` is no longer limited to root retention. If the first
+  attempt to create the next file fails during rotation, `Log` reports
+  `LogLifecycleArchived` for the outgoing file, and a successful retry reports
+  `LogLifecycleCreated`, both with `LogLifecycleReasonRotation`, in place of
+  `LogLifecycleRotated`. Observers that track files must handle it in every
+  retention mode.
+- `VerifyIndex` returns a `*VerificationError` only for damaged content.
+  Operating system errors and `ErrUnsupportedJournal` come back as they are, so
+  do not treat every error as damage. It also needs far less memory.
+- A root inventory that fails because of one file returns a
+  `*RootRetentionFileError` naming it.
 
 Upgrading from Go `v0.10.x`: `v0.11.0` changes the `AddConjunction` and
 `AddDisjunction` methods of `Reader`, `DirectoryReader` and the facade handle
@@ -582,7 +608,7 @@ ambiguous identities and malformed candidates before pruning. Unrelated caller
 metadata directories, such as `identity/`, are permitted when they contain no
 source candidates and must be readable so inventory can establish that exclusion. A missing or inaccessible root is an error, not zero history.
 This inventory does not verify payloads/indexes or certify provenance. Canonical
-machine-named entries must be directories. In unreleased source builds, an
+machine-named entries must be directories. Since `v0.12.0`, an
 inventory that fails because of one file returns a `*RootRetentionFileError` with
 its `Path`; `Damaged` is true only when the header of that file is invalid, not
 when the file cannot be read, has an unknown format or does not belong under its
@@ -662,7 +688,7 @@ effective policy, so edits reverted before maintenance do not force an archive.
 Each newly created successor receives creation cleanup. Explicit rotation limits
 stay fixed.
 
-In unreleased source builds, a failed first attempt to create the next file
+Since `v0.12.0`, a failed first attempt to create the next file
 during rotation emits `LogLifecycleArchived` before retention in both modes.
 A successful retry emits `LogLifecycleCreated`. Both events carry
 `LogLifecycleReasonRotation`. A later cleanup error still leaves observers

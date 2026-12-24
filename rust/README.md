@@ -11,7 +11,7 @@ alias if existing code should import it as `journal`:
 
 ```toml
 [dependencies]
-journal = { package = "systemd-journal-sdk", version = "0.11.0" }
+journal = { package = "systemd-journal-sdk", version = "0.12.0" }
 ```
 
 The workspace also publishes project-prefixed lower-level packages for
@@ -572,6 +572,25 @@ for API examples, caller exclusion, borrowed payloads and recovery costs. Failur
 after a possible file or publication-state mutation prevent further mutation and
 preserve uncertain files during cleanup. Validation and capacity failures known
 to precede mutation leave the writer reusable.
+
+Upgrading from Rust `0.11.x`: `0.12.0` adds and removes no public types, enum
+variants or struct fields, so code that builds against `0.11.x` still builds.
+It changes behavior:
+
+- Writers reserve disk space before they change a file. On a full disk an
+  append, creation or append-open returns the I/O error of the operating system
+  (`JournalError::Io`, which `Log` wraps as `WriterError::Journal`) instead of
+  ending the process with SIGBUS, and the same writer works again once there is
+  space. Copy-on-write file systems and failing disks can still fault; Rust does
+  not catch that. See [Writer APIs](../docs/Writer-APIs.md), Full Disks.
+- An active file occupies its whole size on disk instead of being sparse; a
+  newly created file takes at least 8 MiB. On Linux, archiving a file that the
+  same writer created returns its unused end.
+- `LogLifecycleEvent::Archived` is no longer limited to root retention. If the
+  first attempt to create the next file fails during rotation, `Log` reports
+  `Archived` for the outgoing file, and a successful retry reports `Created`,
+  both with `LogLifecycleReason::Rotation`, in place of `Rotated`. Observers
+  that track files must handle `Archived` in every retention mode.
 
 Upgrading from Rust `0.10.x`: `0.11.0` makes the following source-breaking
 changes. None of the affected types is `#[non_exhaustive]`, so exhaustive enum

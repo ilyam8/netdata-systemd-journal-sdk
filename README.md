@@ -75,18 +75,24 @@ Rust crates. Maintainers then push matching repository/Go tags using their
 existing access. See [the release guide](RELEASING.md) for one-time setup,
 source selection and recovery from an interrupted publication.
 
-Release `0.11.0` (Go and Rust) hardens readers and writers against damaged and
+Release `0.12.0` (Go and Rust) makes a full disk an ordinary error: writers
+reserve disk space before they change a file, instead of letting the operating
+system end the process, and work again once there is space. Active files now
+occupy their full size on disk. Go also turns remaining memory faults in mapped
+files into errors, verifies indexes with far less memory, and separates damaged
+files from files it could not read. Upgrade notes are in
+[the Go API guide](docs/Go-API.md) and [the Rust API guide](docs/Rust-API.md).
+
+Release `0.11.0` (Go and Rust) hardened readers and writers against damaged and
 interrupted files: readers recover the intact entry prefix and report tail loss,
 detect object chain cycles, and decode complete Zstandard streams; writers
-refuse append targets and timestamps systemd would refuse. It adds single-file
+refuse append targets and timestamps systemd would refuse. It added single-file
 boot listing and `BootListOptions`, export and JSON entry encoders, Forward
 Secure Sealing verification-key parsing and directional cursor seeks, plus
-observed-time paging for the Netdata logs function. Rust also fixes registry
+observed-time paging for the Netdata logs function. Rust also fixed registry
 and index-cache handling of relative, replaced and retargeted journal files;
 after a file is moved into a watched tree from outside, queries can still use
-the replaced file's cached index until a rescan or cache eviction. Upgrade notes
-are in [the Go API guide](docs/Go-API.md) and
-[the Rust API guide](docs/Rust-API.md).
+the replaced file's cached index until a rescan or cache eviction.
 
 ## Rust Package
 
@@ -96,7 +102,7 @@ dependency alias:
 
 ```toml
 [dependencies]
-journal = { package = "systemd-journal-sdk", version = "0.11.0" }
+journal = { package = "systemd-journal-sdk", version = "0.12.0" }
 ```
 
 Advanced Rust consumers that need lower-level building blocks can also depend
@@ -113,10 +119,10 @@ on the project-prefixed internal packages:
 
 ## Go Package
 
-Install the Go module at `v0.11.0`:
+Install the Go module at `v0.12.0`:
 
 ```sh
-go get github.com/netdata/systemd-journal-sdk/go@v0.11.0
+go get github.com/netdata/systemd-journal-sdk/go@v0.12.0
 ```
 
 Go `v0.10.0` added opt-in dedicated root history retention

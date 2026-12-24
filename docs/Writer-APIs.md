@@ -111,7 +111,7 @@ move.
 
 ## Full Disks
 
-Unreleased source builds take the disk space of an entry before they write any
+Since `0.12.0`, writers take the disk space of an entry before they write any
 of it. Up to `0.11.0` a growing file got its size but no storage, so on Unix an
 append on a full disk wrote to a mapped block that the file system could not
 provide, and the kernel ended the process with SIGBUS.
