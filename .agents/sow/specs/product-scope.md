@@ -18,7 +18,7 @@ alias it as `journal` in Cargo dependencies to keep the existing
 
 ```toml
 [dependencies]
-journal = { package = "systemd-journal-sdk", version = "0.11.0" }
+journal = { package = "systemd-journal-sdk", version = "0.12.0" }
 ```
 
 The Rust workspace also publishes lower-level project-prefixed packages for
@@ -35,20 +35,23 @@ Netdata Rust integrations:
 
 ## Go Module Release
 
-Go consumers install `github.com/netdata/systemd-journal-sdk/go@v0.11.0`.
-The paired Rust/Go `0.11.0` release hardens readers and writers against
-damaged and interrupted files, adds single-file boot listing and
+Go consumers install `github.com/netdata/systemd-journal-sdk/go@v0.12.0`.
+The paired Rust/Go `0.12.0` release makes a full disk an ordinary writer error
+in both languages; Go also turns remaining mapped-memory faults into errors,
+lowers `VerifyIndex` memory and separates damage from unreadable files. Root
+`v0.12.0` and submodule `go/v0.12.0` tags must identify the same release source
+commit, and Rust registry packages `0.12.0` are published from that commit.
+The previous paired `0.11.0` release hardened readers and writers against
+damaged and interrupted files, added single-file boot listing and
 `BootListOptions`, export and JSON entry encoders, verification-key parsing,
 directional cursor seeks and observed-time paging for the Netdata logs
-function, and fixes Rust registry and index-cache handling of relative,
+function, and fixed Rust registry and index-cache handling of relative,
 replaced and retargeted files, except the stale-index
 window for files moved into a watched tree that the registry has not seen
-(tracked by SOW-0186). Root `v0.11.0` and
-submodule `go/v0.11.0` tags must identify the same release source commit, and
-Rust registry packages `0.11.0` are published from that commit. Public SDK
+(tracked by SOW-0186). Public SDK
 enums and config structs stay exhaustive on purpose (user decision
 2026-12-10): additions break exhaustive consumer code so each upgrade reviews
-them, and every such change is listed in the upgrade notes. The previous
+them, and every such change is listed in the upgrade notes. The
 paired `0.10.0` release added opt-in dedicated root history retention and
 stricter stable-header validation; `0.9.0` added the IndexedSnapshot surface
 and strict offline index verification.
