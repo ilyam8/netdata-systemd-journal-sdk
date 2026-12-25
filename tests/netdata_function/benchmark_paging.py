@@ -28,11 +28,15 @@ def fixture(directory: Path, case: str, count: int) -> list[tuple[int, str]]:
             commit = START * 1_000_000 + (count if i == 1 else i - 1) * STEP
         effective = commit
         message = f"row-{i}"
+        if case == "compressed":
+            message += "-" + "x" * 700
         fields = [("MESSAGE", message), ("SERVICE", "test")]
         if case == "rollback" and i == 1:
             effective -= 1
         elif case == "sparse" and i == count:
             effective = START * 1_000_000 + STEP + 1
+        elif case in ("ordered", "compressed"):
+            effective -= 250
         elif case == "dense":
             # Reverse source order and force repeated changes to the first page.
             effective = START * 1_000_000 + count - i + 1
@@ -47,6 +51,7 @@ def fixture(directory: Path, case: str, count: int) -> list[tuple[int, str]]:
         seqnum_id="03" * 16,
         file_id="04" * 16,
         entries=entries,
+        compression="zstd" if case == "compressed" else "none",
     )
     return sorted(expected)
 
@@ -63,20 +68,26 @@ def main() -> int:
         parser.error("peer names must be distinct")
     failed = False
     with tempfile.TemporaryDirectory() as work:
-        for case in ("plain", "sparse", "dense", "rollback"):
+        for case in ("plain", "sparse", "dense", "rollback", "ordered", "compressed"):
             directory = Path(work) / case
             ordered = fixture(directory, case, args.entries)
-            for direction in ("forward", "backward"):
+            pages = [("forward", False), ("backward", False)]
+            if case == "compressed":
+                pages.append(("forward", True))
+            for direction, empty in pages:
                 after = START + (args.entries * STEP // 1_000_000 - 1 if case == "rollback" else 0)
-                matches = [row for row in ordered if row[0] >= after * 1_000_000]
+                before = START + args.entries * STEP // 1_000_000 + 1
+                if empty:
+                    after, before = START - 100, START - 10
+                matches = [row for row in ordered if after * 1_000_000 <= row[0] < (before + 1) * 1_000_000]
                 expected = matches[:LIMIT] if direction == "forward" else matches[-LIMIT:]
                 payload = json.dumps(dict(
-                    after=after, before=START + args.entries * STEP // 1_000_000 + 1,
+                    after=after, before=before,
                     direction=direction, data_only=True, last=LIMIT,
                 )).encode()
                 times = {name: [] for name, _ in args.peer}
                 correct = {name: True for name, _ in args.peer}
-                examined = {}
+                stats = {}
                 for run in range(args.runs + 1):
                     peers = args.peer if run % 2 == 0 else reversed(args.peer)
                     for name, binary in peers:
@@ -86,14 +97,19 @@ def main() -> int:
                             raise RuntimeError(f"{name} failed on {case} {direction}")
                         rows = [(r["timestamp"], r["message"]) for r in response_rows(doc)]
                         correct[name] &= rows == expected[::-1]
-                        examined[name] = doc["_stats"]["sdk_explorer"]["rows_examined"]
+                        stats[name] = doc["_stats"]["sdk_explorer"]
                         if run:
                             times[name].append(result["wall_seconds"] * 1000)
                 for name, samples in times.items():
                     failed |= not correct[name]
                     print(json.dumps(dict(
-                        peer=name, case=case, direction=direction, correct=correct[name],
-                        median_ms=round(statistics.median(samples), 3), examined=examined[name],
+                        peer=name, case="compressed-empty" if empty else case,
+                        direction=direction, correct=correct[name],
+                        median_ms=round(statistics.median(samples), 3),
+                        examined=stats[name]["rows_examined"],
+                        loaded=stats[name]["data_payloads_loaded"],
+                        decompressed=stats[name]["payloads_decompressed"],
+                        expanded=stats[name]["returned_row_expansions"],
                     )))
     return int(failed)
 

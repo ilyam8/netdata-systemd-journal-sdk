@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -255,6 +256,69 @@ func TestNetdataDelayedBoundaryTies(t *testing.T) {
 		rowPayloadsTestTime + 21, rowPayloadsTestTime + 20, rowPayloadsTestTime + 10,
 		rowPayloadsTestTime + 32, rowPayloadsTestTime + 31, rowPayloadsTestTime + 30,
 	})
+}
+
+func TestNetdataDelayedCompressedMessages(t *testing.T) {
+	service := strings.Repeat("service", 32)
+	var rows []explorerTestEntry
+	for i := uint64(1); i <= 256; i++ {
+		commit := rowPayloadsTestTime + i*1000
+		rows = append(rows, explorerTestEntry{commit, [][]byte{
+			fmt.Appendf(nil, "MESSAGE=%d-%s", i, strings.Repeat("x", 700)),
+			[]byte("SERVICE=" + service), fmt.Appendf(nil, "_SOURCE_REALTIME_TIMESTAMP=%d", commit-250),
+		}})
+	}
+	dir := filepath.Dir(createExplorerRawJournalWithOptions(t, rows, func(opts *Options) {
+		opts.Compression = CompressionZSTD
+		opts.CompressThresholdBytes = 128
+	}))
+	for _, direction := range []string{"forward", "backward"} {
+		for _, mode := range []string{"data", "delta", "full", "empty", "search"} {
+			t.Run(direction+"/"+mode, func(t *testing.T) {
+				request := map[string]any{
+					"after": 1_700_000_000, "before": 1_700_000_001, "last": 2, "direction": direction,
+					"data_only": mode != "full", "delta": mode == "delta", "facets": []any{"SERVICE"}, "histogram": "SERVICE",
+				}
+				expected := []uint64{1750, 750}
+				if direction == "backward" {
+					expected = []uint64{255750, 254750}
+				}
+				switch mode {
+				case "empty":
+					request["after"], request["before"] = 1_699_999_900, 1_699_999_990
+					expected = nil
+				case "search":
+					request["query"] = "256-xxx"
+					expected = []uint64{255750}
+				}
+				response := runNetdataContractRequest(t, dir, request)
+				for i := range expected {
+					expected[i] += rowPayloadsTestTime
+				}
+				assertUint64Slice(t, responseColumnUint64s(t, response, "timestamp"), expected)
+				stats := anyMap(t, response["_stats"])["sdk_explorer"].(ExplorerStats)
+				// Full and delta read the one shared compressed service.
+				// Only search needs to decompress the messages.
+				want := uint64(0)
+				if mode == "delta" || mode == "full" {
+					want = 1
+				}
+				if mode == "search" {
+					if stats.PayloadsDecompressed <= 1 {
+						t.Fatal("search skipped compressed messages")
+					}
+				} else if stats.PayloadsDecompressed != want {
+					t.Fatalf("decompressed %d during selection, want %d", stats.PayloadsDecompressed, want)
+				}
+				if stats.ReturnedRowExpansions != uint64(len(expected)) {
+					t.Fatalf("expanded %d rows, want %d", stats.ReturnedRowExpansions, len(expected))
+				}
+				if mode == "full" && responseFacetCount(t, response, "facets", "SERVICE", service) != 256 {
+					t.Fatal("missing service values")
+				}
+			})
+		}
+	}
 }
 
 func TestNetdataDelayedAfterStopCheck(t *testing.T) {

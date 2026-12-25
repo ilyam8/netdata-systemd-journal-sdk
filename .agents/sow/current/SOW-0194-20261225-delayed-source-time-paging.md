@@ -263,3 +263,34 @@ Netdata tests pass. Both wrappers returned the reference pages in both
 directions in four benchmark cases, including a narrow window over a
 clock step. With 8,192 entries the rollback case examined 13 candidates.
 Plain files and observed paging keep their previous seek and file rules.
+
+### Source-time selection cost
+
+A 256-row regression with the message first reproduced needless inflates
+in Go and Rust. Full and delta now decompress the requested shared service
+once, row-only and empty queries decompress no messages in selection,
+and text search still searches messages. The Rust fixture uses LZ4 because
+its Zstandard writer stored the test message verbatim. Go and the shared
+wrapper benchmark use Zstandard.
+
+The first candidate indexed every selected offset. It increased backward
+latency on 100,000 ordered short delays from 21 to 38 ms in Go and 25 to
+41 ms in Rust. Rejected it. Only compressed DATA offsets for requested
+fields are retained now, with cancellation checks, fallback on failed
+walks and a cutoff for newly appended DATA. Uncompressed files avoid the
+walk. Single-use timestamps bypass label storage. No persistent index or
+cache version changes.
+
+Five measured runs after warmup on macOS arm64, including wrapper startup.
+At 16,384 unique compressed messages, 250 microseconds of lag and 200 rows,
+forward selection went from 16,384 message inflates to zero. Medians were
+60.2 to 9.6 ms in Go and 18.5 to 10.7 ms in Rust. On 100,000 ordered rows
+forward went from 43.3 to 28.1 ms and 45.4 to 31.4 ms. Backward was 17.7
+to 18.1 ms and 24.5 to 23.7 ms. The earlier bounded scan on f3a3f6d7
+was faster on ordered input but misses eligible entries on other inputs.
+Header work remains proportional to candidates when time order is unknown.
+
+Focused Go Explorer and Netdata and 67 Rust tests passed. The shared
+benchmark checked ordered identities, both directions, compressed and
+empty windows. No new duplication. Checked fallback and search separately
+in code review. No wire or ordinary Explorer change.

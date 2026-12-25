@@ -5211,6 +5211,87 @@ mod tests {
     }
 
     #[test]
+    fn netdata_delayed_compressed_messages() {
+        let dir = TempDir::new().unwrap();
+        let repo_file = RepoFile::from_path(&dir.path().join("compressed.journal")).unwrap();
+        let options = JournalFileOptions::new(test_uuid(1), test_uuid(2), test_uuid(3))
+            .with_compression(crate::Compression::Lz4)
+            .with_compress_threshold(128);
+        let mut file = JournalFile::<MmapMut>::create(&repo_file, options).unwrap();
+        let mut writer = JournalWriter::new_with_compression(
+            &mut file,
+            1,
+            test_uuid(4),
+            crate::Compression::Lz4,
+            128,
+        )
+        .unwrap();
+        let service = "service".repeat(32);
+        let service_field = format!("SERVICE={service}");
+        for i in 1..=256 {
+            let commit = ROW_TIME + i * 1000;
+            let message = format!("MESSAGE={i}-{}", "x".repeat(700));
+            let source = format!("_SOURCE_REALTIME_TIMESTAMP={}", commit - 250);
+            writer
+                .add_entry(
+                    &mut file,
+                    &[
+                        message.as_bytes(),
+                        service_field.as_bytes(),
+                        source.as_bytes(),
+                    ],
+                    commit,
+                    i,
+                )
+                .unwrap();
+        }
+        file.sync().unwrap();
+        for direction in ["forward", "backward"] {
+            for mode in ["data", "delta", "full", "empty", "search"] {
+                let mut request = json!({
+                    "after": 1_700_000_000, "before": 1_700_000_001, "last": 2, "direction": direction,
+                    "data_only": mode != "full", "delta": mode == "delta", "facets": ["SERVICE"], "histogram": "SERVICE",
+                });
+                let expected = match mode {
+                    "empty" => {
+                        request["after"] = json!(1_699_999_900);
+                        request["before"] = json!(1_699_999_990);
+                        vec![]
+                    }
+                    "search" => {
+                        request["query"] = json!("256-xxx");
+                        vec![255750]
+                    }
+                    _ if direction == "forward" => vec![1750, 750],
+                    _ => vec![255750, 254750],
+                };
+                let response = run_netdata_contract_request(dir.path(), request);
+                assert_eq!(
+                    response_column_u64s(&response, "timestamp"),
+                    expected.iter().map(|t| ROW_TIME + t).collect::<Vec<_>>(),
+                    "{direction} {mode}"
+                );
+                let stats = &response["_stats"]["sdk_explorer"];
+                // Full and delta read the one shared compressed service.
+                // Only search needs to decompress the messages.
+                let decompressed = stats["payloads_decompressed"].as_u64().unwrap();
+                match mode {
+                    "search" => assert!(decompressed > 1),
+                    "full" | "delta" => assert_eq!(decompressed, 1),
+                    _ => assert_eq!(decompressed, 0),
+                }
+                assert_eq!(stats["returned_row_expansions"], expected.len());
+                if mode == "full" {
+                    assert_eq!(
+                        response_facet_count(&response, "facets", "SERVICE", &service),
+                        256
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn netdata_delayed_after_stop_check() {
         let dir = TempDir::new().unwrap();
         let mut rows: Vec<_> = (1..=128).map(|i| (i * 100_000, 0)).collect();

@@ -216,12 +216,16 @@ python3 -B tests/netdata_function/benchmark_paging.py   --peer Go=.local/paging-
 
 The benchmark writes plain entries, a single delayed final entry, and
 entries in reverse source-time order. It also checks a clock rollback
-inside a file containing a source timestamp. Each peer requests 64 rows in both
-directions. The default is 8,192 entries and seven timed runs after one
+inside a file containing a source timestamp. Ordered entries delayed by
+250 microseconds cover both ordinary and Zstandard-compressed messages.
+Each peer requests 64 rows in both directions and an empty window before
+the compressed entries. The default is 8,192 entries and seven timed runs after one
 warmup. Set `--entries` and `--runs` to change those counts. Add named
 `--peer` arguments for other revisions.
 
 Each JSON line reports the median wall time including startup, Explorer's
 row examination count and whether the ordered timestamps and messages
-match the reference sort. The count excludes skipped ENTRY headers. Any
+match the reference sort. The count excludes skipped ENTRY headers.
+Loads and decompressions measure selection work. Expansions count rows
+read for output. No message needs decompression during selection here. Any
 incorrect page makes the benchmark exit nonzero after reporting all cases.

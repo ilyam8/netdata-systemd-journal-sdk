@@ -989,7 +989,14 @@ fn offset_slot(offset: u64) -> usize {
     value as usize
 }
 
+struct CompressedPageFields {
+    indexed_through: NonZeroU64,
+    offsets: HashSet<NonZeroU64>,
+}
+
 struct ExplorerAccumulator {
+    time_only: bool,
+    wanted_compressed: Option<CompressedPageFields>,
     field_lookup: HashMap<Vec<u8>, usize>,
     fields: Vec<Vec<u8>>,
     flags: Vec<u8>,
@@ -1054,6 +1061,8 @@ impl ExplorerAccumulator {
 
     fn new(histogram: Option<&ExplorerHistogram>) -> Self {
         Self {
+            time_only: false,
+            wanted_compressed: None,
             field_lookup: HashMap::new(),
             fields: Vec::new(),
             flags: Vec::new(),
@@ -2022,6 +2031,7 @@ impl FileReader {
         mut control: Option<&mut ExplorerControl<'_>>,
     ) -> Result<()> {
         self.seek_for_explorer(query, control.as_deref());
+        self.index_page_fields(query, accumulator, control.as_deref_mut(), &result.stats);
         let mut row_id = 0u64;
         let mut rows_seen = 0u64;
         let mut deferred_values = Vec::new();
@@ -2084,6 +2094,7 @@ impl FileReader {
         mut control: Option<&mut ExplorerControl<'_>>,
     ) -> Result<()> {
         self.seek_for_explorer(query, control.as_deref());
+        self.index_page_fields(query, accumulator, control.as_deref_mut(), &result.stats);
         let mode = CombinedScanMode {
             include_main: query_needs_main_pass(query),
             include_facets,
@@ -2163,6 +2174,7 @@ impl FileReader {
         mut control: Option<&mut ExplorerControl<'_>>,
     ) -> Result<()> {
         self.seek_for_explorer(query, control.as_deref());
+        self.index_page_fields(query, accumulator, control.as_deref_mut(), stats);
         let defer_apply = query.after_realtime_usec.is_some()
             || query.before_realtime_usec.is_some()
             || query_has_fts(query);
@@ -2216,6 +2228,63 @@ impl FileReader {
         Ok(())
     }
 
+    // Only remember compressed DATA offsets for requested fields. A failed
+    // FIELD walk leaves ordinary row classification in place.
+    fn index_page_fields(
+        &self,
+        query: &ExplorerQuery,
+        accumulator: &mut ExplorerAccumulator,
+        control: Option<&mut ExplorerControl<'_>>,
+        stats: &ExplorerStats,
+    ) {
+        let Some(control) = control.filter(|c| c.source_page.is_some() && !query_has_fts(query))
+        else {
+            return;
+        };
+        if self.recovery_status().incomplete() {
+            return;
+        }
+        accumulator.time_only = accumulator.flags == [FACET_SOURCE_REALTIME];
+        let compression = HeaderIncompatibleFlags::CompressedXz as u32
+            | HeaderIncompatibleFlags::CompressedLz4 as u32
+            | HeaderIncompatibleFlags::CompressedZstd as u32;
+        if self.header_snapshot.header.incompatible_flags & compression == 0 {
+            return;
+        }
+        accumulator.wanted_compressed = self.inner.with_file(|file| {
+            if file.field_hash_table_ref().is_none() {
+                return None;
+            }
+            // A live reader can see DATA appended after this walk.
+            let indexed_through = file.journal_header_ref().tail_object_offset?;
+            let mut selected = HashSet::new();
+            let mut visited = 0u64;
+            for field in &accumulator.fields {
+                let mut found = false;
+                for item in file.field_data_objects_with_offsets(field).ok()? {
+                    let (offset, data) = item.ok()?;
+                    found = true;
+                    data.header.n_entries?;
+                    if data.is_compressed() {
+                        selected.insert(offset);
+                    }
+                    drop(data);
+                    visited += 1;
+                    if visited % EXPLORER_CONTROL_CHECK_EVERY_ROWS == 0 && control.check(stats) {
+                        return None;
+                    }
+                }
+                if !found && field == SOURCE_REALTIME_FIELD {
+                    return None;
+                }
+            }
+            Some(CompressedPageFields {
+                indexed_through,
+                offsets: selected,
+            })
+        });
+    }
+
     fn scan_current_row(
         &mut self,
         query: &ExplorerQuery,
@@ -2239,6 +2308,30 @@ impl FileReader {
                         break;
                     };
                     stats.data_refs_seen = stats.data_refs_seen.saturating_add(1);
+                    if accumulator.time_only {
+                        // Single-use timestamps need no cached value or facet label.
+                        if let Ok(data) = fields.file.data_ref(data_offset) {
+                            if data.header.n_entries.map(NonZeroU64::get) == Some(1)
+                                && !data.is_compressed()
+                            {
+                                let payload = data.raw_payload();
+                                if payload.len() <= SOURCE_REALTIME_FIELD.len() {
+                                    stats.data_refs_skipped += 1;
+                                    continue;
+                                }
+                                stats.data_payloads_loaded += 1;
+                                stats.data_cache_misses += 1;
+                                stats.data_objects_classified += 1;
+                                if let Some((SOURCE_REALTIME_FIELD, value)) =
+                                    split_payload_bytes(payload)
+                                {
+                                    out.timestamp = parse_source_realtime(value);
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     let class = classify_data_for_accumulator(
                         fields.file,
                         row,
@@ -2882,15 +2975,23 @@ fn payload_for_classification<'a>(
     row: &'a mut CurrentRowView,
     data_offset: NonZeroU64,
     stats: &mut ExplorerStats,
-) -> Result<&'a [u8]> {
+    wanted_compressed: Option<&CompressedPageFields>,
+) -> Result<Option<&'a [u8]>> {
     stats.data_cache_misses = stats.data_cache_misses.saturating_add(1);
-    stats.data_payloads_loaded = stats.data_payloads_loaded.saturating_add(1);
     let was_compressed = file.data_ref(data_offset)?.is_compressed();
+    if was_compressed
+        && wanted_compressed.is_some_and(|index| {
+            data_offset <= index.indexed_through && !index.offsets.contains(&data_offset)
+        })
+    {
+        return Ok(None);
+    }
+    stats.data_payloads_loaded = stats.data_payloads_loaded.saturating_add(1);
     let payload = row.read_payload_at(file, data_offset)?;
     if was_compressed {
         stats.payloads_decompressed = stats.payloads_decompressed.saturating_add(1);
     }
-    Ok(row.payload_slice(payload))
+    Ok(Some(row.payload_slice(payload)))
 }
 
 fn fts_flags_for_value(
@@ -2950,8 +3051,15 @@ fn classify_data_for_accumulator(
         return Ok(class);
     }
 
-    let payload = match payload_for_classification(file, row, data_offset, stats) {
-        Ok(payload) => payload,
+    let payload = match payload_for_classification(
+        file,
+        row,
+        data_offset,
+        stats,
+        accumulator.wanted_compressed.as_ref(),
+    ) {
+        Ok(Some(payload)) => payload,
+        Ok(None) => return Ok(OffsetClass::Irrelevant),
         // A bad DATA object costs its field, as in the entry readers.
         Err(SdkError::Journal(err)) if err.is_recoverable_entry_data() => {
             accumulator

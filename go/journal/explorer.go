@@ -1625,6 +1625,9 @@ func offsetSlot(offset uint64) int {
 }
 
 type explorerAccumulator struct {
+	timeOnly                  bool
+	wantedCompressed          map[uint64]struct{}
+	indexedThrough            uint64
 	fieldLookup               map[string]int
 	fields                    [][]byte
 	flags                     []uint8
@@ -1847,6 +1850,7 @@ func (r *Reader) scanExplorerMain(query ExplorerQuery, candidates explorerCandid
 	if err := r.seekForExplorer(query, control); err != nil {
 		return err
 	}
+	r.indexPageFields(query, acc, control, result.Stats)
 	candidates.prepare(query.Direction)
 	var rowID, rowsSeen uint64
 	var deferred []int
@@ -1892,6 +1896,7 @@ func (r *Reader) scanExplorerCombined(query ExplorerQuery, candidates explorerCa
 	if err := r.seekForExplorer(query, control); err != nil {
 		return err
 	}
+	r.indexPageFields(query, acc, control, result.Stats)
 	candidates.prepare(query.Direction)
 	mode := combinedScanMode{includeMain: queryNeedsMainPass(query), includeFacets: includeFacets}
 	var rowID, rowsSeen uint64
@@ -1981,6 +1986,7 @@ func (r *Reader) scanExplorerFacet(query ExplorerQuery, candidates explorerCandi
 	if err := r.seekForExplorer(query, control); err != nil {
 		return err
 	}
+	r.indexPageFields(query, acc, control, *stats)
 	candidates.prepare(query.Direction)
 	needsFTS := queryHasFTS(query)
 	deferApply := query.AfterRealtimeUsec != nil || query.BeforeRealtimeUsec != nil || needsFTS
@@ -2138,6 +2144,44 @@ const (
 	scanApplyDeferred
 )
 
+// Only remember compressed DATA offsets for requested fields. A failed
+// FIELD walk leaves ordinary row classification in place.
+func (r *Reader) indexPageFields(query ExplorerQuery, acc *explorerAccumulator, control *ExplorerControl, stats ExplorerStats) {
+	if control == nil || control.sourcePage == nil || queryHasFTS(query) || r.recovery.Incomplete() {
+		return
+	}
+	acc.timeOnly = len(acc.flags) == 1 && acc.flags[0] == facetSourceRealtime
+	if r.header.incompatibleFlags&(incompatibleCompressedXZ|incompatibleCompressedLZ4|incompatibleCompressedZSTD) == 0 {
+		return
+	}
+	// A live reader can see DATA appended after this walk.
+	acc.indexedThrough = r.header.tailObjectOffset
+	selected := make(map[uint64]struct{})
+	visited := 0
+	for field := range acc.fieldLookup {
+		offset, found, err := r.findFieldHeadDataOffset([]byte(field))
+		if err != nil || (!found && field == string(sourceRealtimeField)) || (found && offset == 0) {
+			return
+		}
+		var chain chainGuard
+		for offset != 0 {
+			header, err := r.readDataHeaderAt(offset)
+			if err != nil || !chain.advance(offset, header.nextFieldOffset, true) || header.nEntries == 0 {
+				return
+			}
+			if header.object.flag != 0 {
+				selected[offset] = struct{}{}
+			}
+			visited++
+			offset = header.nextFieldOffset
+			if visited%explorerControlCheckEveryRows == 0 && control.check(stats) {
+				return
+			}
+		}
+	}
+	acc.wantedCompressed = selected
+}
+
 func (r *Reader) scanCurrentRow(query ExplorerQuery, acc *explorerAccumulator, rowID uint64, apply scanApplyMode, deferred *[]int, stats *ExplorerStats, needsFTS bool) (rowScan, error) {
 	stats.RowsExamined++
 	var out rowScan
@@ -2149,6 +2193,32 @@ func (r *Reader) scanCurrentRow(query ExplorerQuery, acc *explorerAccumulator, r
 	}
 	for _, dataOffset := range offsets {
 		stats.DataRefsSeen++
+		if acc.timeOnly {
+			// Single-use timestamps need no cached value or facet label.
+			header, err := r.readDataHeaderAt(dataOffset)
+			if err == nil && header.nEntries == 1 && header.object.flag == 0 {
+				if header.object.size < r.dataPayloadOffset()+uint64(len(sourceRealtimeField))+1 {
+					stats.DataRefsSkipped++
+					continue
+				}
+				payload, err := r.readDataPayloadWithHeader(dataOffset, header)
+				if err != nil {
+					if recoverableEntryDataError(err) {
+						continue
+					}
+					return out, err
+				}
+				stats.DataPayloadsLoaded++
+				stats.DataCacheMisses++
+				stats.DataObjectsClassified++
+				field, value, ok := splitRawPayload(payload)
+				if ok && bytes.Equal(field, sourceRealtimeField) {
+					out.timestamp = parseSourceRealtime(value)
+					break
+				}
+				continue
+			}
+		}
 		class, err := r.classifyDataForAccumulator(dataOffset, acc, needsFTS, query, stats)
 		if err != nil {
 			return out, err
@@ -2188,8 +2258,13 @@ func (r *Reader) classifyDataForAccumulator(dataOffset uint64, acc *explorerAccu
 		return class, nil
 	}
 	stats.DataCacheMisses++
-	stats.DataPayloadsLoaded++
 	header, err := r.readDataHeaderAt(dataOffset)
+	if err == nil && header.object.flag != 0 && acc.wantedCompressed != nil && dataOffset <= acc.indexedThrough {
+		if _, wanted := acc.wantedCompressed[dataOffset]; !wanted {
+			return offsetClass{kind: offsetClassIrrelevant}, nil
+		}
+	}
+	stats.DataPayloadsLoaded++
 	var payload []byte
 	if err == nil {
 		payload, err = r.readDataPayloadWithHeader(dataOffset, header)

@@ -486,6 +486,12 @@ matches the Netdata UI one-anchor assumption
   skip a row committed strictly below a full page. A forward scan can skip
   a later row if a bounded walk of the source FIELD's DATA postings proves
   that it has no source time. An incomplete walk never excludes a row.
+- For compressed journals with a usable index, source-time scans use
+  the requested fields' DATA chains to rule out unrelated compressed
+  payloads. Full-text search still reads searchable values. Incomplete
+  recovery or a failed chain walk falls back to ordinary classification.
+  Single-use uncompressed timestamps need no persistent facet label when
+  time is the only requested value.
 - Sampling or a periodic stop based on commit time could discard a delayed
   winner. These files bypass both, including for analysis and delta queries.
   This can cost a full scan. The caller still receives capped drift updates.
