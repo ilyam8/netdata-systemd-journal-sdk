@@ -475,7 +475,10 @@ matches the Netdata UI one-anchor assumption
   checks the FIELD hash table when selecting files and at scan time.
   Where the field may occur, the SDK applies the upper bound to effective
   time. Neither learned drift nor the plugin's two-minute cap proves a
-  safe upper bound on commit time. The lower commit bound remains safe.
+  safe upper bound on commit time. A clock step can also leave the head
+  and tail inside the file's range. Scan from the appropriate edge and
+  apply the lower commit bound per entry, without seeking, stopping or
+  excluding a source-bearing file by its endpoint times.
 - Each such scan keeps the best `last` eligible positions plus all ties at
   the current boundary. A heap tracks that boundary. Only surviving
   positions need formatted cursors. The normal merge and deferred payload

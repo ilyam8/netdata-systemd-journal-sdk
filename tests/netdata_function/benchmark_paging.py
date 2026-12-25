@@ -22,10 +22,16 @@ def fixture(directory: Path, case: str, count: int) -> list[tuple[int, str]]:
     expected = []
     for i in range(1, count + 1):
         commit = START * 1_000_000 + i * STEP
+        if case == "rollback":
+            # The first entry belongs near the end of the window.
+            # A seek or stop based on later commits can miss it.
+            commit = START * 1_000_000 + (count if i == 1 else i - 1) * STEP
         effective = commit
         message = f"row-{i}"
         fields = [("MESSAGE", message), ("SERVICE", "test")]
-        if case == "sparse" and i == count:
+        if case == "rollback" and i == 1:
+            effective -= 1
+        elif case == "sparse" and i == count:
             effective = START * 1_000_000 + STEP + 1
         elif case == "dense":
             # Reverse source order and force repeated changes to the first page.
@@ -57,13 +63,15 @@ def main() -> int:
         parser.error("peer names must be distinct")
     failed = False
     with tempfile.TemporaryDirectory() as work:
-        for case in ("plain", "sparse", "dense"):
+        for case in ("plain", "sparse", "dense", "rollback"):
             directory = Path(work) / case
             ordered = fixture(directory, case, args.entries)
             for direction in ("forward", "backward"):
-                expected = ordered[:LIMIT] if direction == "forward" else ordered[-LIMIT:]
+                after = START + (args.entries * STEP // 1_000_000 - 1 if case == "rollback" else 0)
+                matches = [row for row in ordered if row[0] >= after * 1_000_000]
+                expected = matches[:LIMIT] if direction == "forward" else matches[-LIMIT:]
                 payload = json.dumps(dict(
-                    after=START, before=START + args.entries * STEP // 1_000_000 + 1,
+                    after=after, before=START + args.entries * STEP // 1_000_000 + 1,
                     direction=direction, data_only=True, last=LIMIT,
                 )).encode()
                 times = {name: [] for name, _ in args.peer}

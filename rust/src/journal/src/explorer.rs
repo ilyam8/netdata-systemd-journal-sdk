@@ -1316,8 +1316,8 @@ impl FileReader {
         query: &mut ExplorerQuery,
         control: &mut ExplorerControl<'_>,
     ) {
-        // Only the lower bound is safe for seeking. Check the upper bound
-        // after reading the source time, which never exceeds commit time.
+        // Source time cannot exceed commit time. The lower bound can reject
+        // a single ENTRY, but clock steps make time seeks and stops unsafe.
         control.effective_window =
             Some((query.after_realtime_usec, query.before_realtime_usec.take()));
         let mut page = SourceTimePage {
@@ -1662,7 +1662,7 @@ impl FileReader {
         }
 
         self.configure_explorer_filters(query, excluded_field)?;
-        self.seek_for_explorer(query);
+        self.seek_for_explorer(query, None);
         let mut offsets = HashSet::new();
         while self.step_for_explorer(query.direction)? {
             let Some(metadata) = self.row.metadata() else {
@@ -1727,6 +1727,10 @@ impl FileReader {
             return Ok(ExplorerLoopStep::Skip);
         };
         if stop_by_commit_time(query, metadata.realtime) {
+            if control.is_some_and(|c| c.source_page.is_some()) {
+                // A clock step can put earlier entries back in range.
+                return Ok(ExplorerLoopStep::Skip);
+            }
             return Ok(ExplorerLoopStep::Stop);
         }
         if skip_by_commit_time(query, metadata.realtime)
@@ -2017,7 +2021,7 @@ impl FileReader {
         row_payload_mode: &mut ExplorerRowPayloadMode<'_>,
         mut control: Option<&mut ExplorerControl<'_>>,
     ) -> Result<()> {
-        self.seek_for_explorer(query);
+        self.seek_for_explorer(query, control.as_deref());
         let mut row_id = 0u64;
         let mut rows_seen = 0u64;
         let mut deferred_values = Vec::new();
@@ -2079,7 +2083,7 @@ impl FileReader {
         row_payload_mode: &mut ExplorerRowPayloadMode<'_>,
         mut control: Option<&mut ExplorerControl<'_>>,
     ) -> Result<()> {
-        self.seek_for_explorer(query);
+        self.seek_for_explorer(query, control.as_deref());
         let mode = CombinedScanMode {
             include_main: query_needs_main_pass(query),
             include_facets,
@@ -2158,7 +2162,7 @@ impl FileReader {
         stats: &mut ExplorerStats,
         mut control: Option<&mut ExplorerControl<'_>>,
     ) -> Result<()> {
-        self.seek_for_explorer(query);
+        self.seek_for_explorer(query, control.as_deref());
         let defer_apply = query.after_realtime_usec.is_some()
             || query.before_realtime_usec.is_some()
             || query_has_fts(query);
@@ -2270,7 +2274,14 @@ impl FileReader {
         Ok(out)
     }
 
-    fn seek_for_explorer(&mut self, query: &ExplorerQuery) {
+    fn seek_for_explorer(&mut self, query: &ExplorerQuery, control: Option<&ExplorerControl<'_>>) {
+        if control.is_some_and(|c| c.source_page.is_some()) {
+            match query.direction {
+                Direction::Forward => self.seek_head(),
+                Direction::Backward => self.seek_tail(),
+            }
+            return;
+        }
         let anchor = if query.stop_when_rows_full {
             query.anchor
         } else {

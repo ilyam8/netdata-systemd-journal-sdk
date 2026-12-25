@@ -215,7 +215,8 @@ python3 -B tests/netdata_function/benchmark_paging.py   --peer Go=.local/paging-
 ```
 
 The benchmark writes plain entries, a single delayed final entry, and
-entries in reverse source-time order. Each peer requests 64 rows in both
+entries in reverse source-time order. It also checks a clock rollback
+inside a file containing a source timestamp. Each peer requests 64 rows in both
 directions. The default is 8,192 entries and seven timed runs after one
 warmup. Set `--entries` and `--runs` to change those counts. Add named
 `--peer` arguments for other revisions.

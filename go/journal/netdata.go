@@ -2401,6 +2401,7 @@ func selectNetdataJournalFiles(paths []string, request netdataRequest, readerOpt
 // a file that starts late can come before a long one that starts early.
 func fileCannotAffectDataPage(combined *netdataCombinedResult, request netdataRequest, order netdataJournalFileOrderInfo) bool {
 	if !request.DataOnly || request.Delta || request.Tail ||
+		(!request.observedTimePaging && order.mayHaveSourceRealtime) ||
 		len(combined.Rows) == 0 || len(combined.Rows) < request.Limit {
 		return false
 	}
@@ -2409,11 +2410,12 @@ func fileCannotAffectDataPage(combined *netdataCombinedResult, request netdataRe
 	if request.Direction == DirectionBackward {
 		return order.MsgLastRealtimeUsec < saturatingSub(last, order.JournalVsRealtimeDeltaUsec)
 	}
-	return (request.observedTimePaging || !order.mayHaveSourceRealtime) && order.MsgFirstRealtimeUsec > saturatingAdd(last, order.JournalVsRealtimeDeltaUsec)
+	return order.MsgFirstRealtimeUsec > saturatingAdd(last, order.JournalVsRealtimeDeltaUsec)
 }
 
 func journalFileOrderMayOverlapRequest(info netdataJournalFileOrderInfo, request netdataRequest) bool {
-	if info.MsgLastRealtimeUsec == 0 {
+	// Head and tail times need not be extrema after a wall-clock step.
+	if info.MsgLastRealtimeUsec == 0 || (!request.observedTimePaging && info.mayHaveSourceRealtime) {
 		return true
 	}
 	first := saturatingSub(info.MsgFirstRealtimeUsec, netdataJournalRealtimeDeltaMax)
@@ -2421,7 +2423,7 @@ func journalFileOrderMayOverlapRequest(info netdataJournalFileOrderInfo, request
 	if request.AfterRealtimeUsec != nil && last < *request.AfterRealtimeUsec {
 		return false
 	}
-	if !request.observedTimePaging && !info.mayHaveSourceRealtime && request.BeforeRealtimeUsec != nil && first > *request.BeforeRealtimeUsec {
+	if !request.observedTimePaging && request.BeforeRealtimeUsec != nil && first > *request.BeforeRealtimeUsec {
 		return false
 	}
 	return true

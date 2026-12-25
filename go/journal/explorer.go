@@ -1844,7 +1844,7 @@ func (a *explorerAccumulator) finishHistogram(histogram *ExplorerHistogram) {
 }
 
 func (r *Reader) scanExplorerMain(query ExplorerQuery, candidates explorerCandidateSet, acc *explorerAccumulator, result *ExplorerResult, rowOffsets *[]uint64, control *ExplorerControl) error {
-	if err := r.seekForExplorer(query); err != nil {
+	if err := r.seekForExplorer(query, control); err != nil {
 		return err
 	}
 	candidates.prepare(query.Direction)
@@ -1889,7 +1889,7 @@ func (r *Reader) scanExplorerMain(query ExplorerQuery, candidates explorerCandid
 }
 
 func (r *Reader) scanExplorerCombined(query ExplorerQuery, candidates explorerCandidateSet, acc *explorerAccumulator, result *ExplorerResult, includeFacets bool, rowOffsets *[]uint64, control *ExplorerControl) error {
-	if err := r.seekForExplorer(query); err != nil {
+	if err := r.seekForExplorer(query, control); err != nil {
 		return err
 	}
 	candidates.prepare(query.Direction)
@@ -1978,7 +1978,7 @@ func applyCombinedDeferredValues(query ExplorerQuery, acc *explorerAccumulator, 
 }
 
 func (r *Reader) scanExplorerFacet(query ExplorerQuery, candidates explorerCandidateSet, acc *explorerAccumulator, stats *ExplorerStats, control *ExplorerControl) error {
-	if err := r.seekForExplorer(query); err != nil {
+	if err := r.seekForExplorer(query, control); err != nil {
 		return err
 	}
 	candidates.prepare(query.Direction)
@@ -2035,6 +2035,10 @@ func (r *Reader) nextExplorerRowFrame(query ExplorerQuery, candidates *explorerC
 			return explorerRowFrame{}, false, true, nil
 		}
 		frame, keep, stop, err := r.explorerFrameForOffset(query, offset)
+		if err == nil && stop && control != nil && control.sourcePage != nil {
+			// A clock step can put earlier entries back in range.
+			continue
+		}
 		if err != nil || stop {
 			return explorerRowFrame{}, false, stop, err
 		}
@@ -2322,8 +2326,8 @@ func (r *Reader) sparseSourceEntries(budget uint64) map[uint64]struct{} {
 }
 
 func (r *Reader) selectBySourceTime(query *ExplorerQuery, control *ExplorerControl) {
-	// Source time cannot exceed commit time. Only the lower bound is
-	// safe for seeking. Check the upper bound after reading the field.
+	// Source time cannot exceed commit time. The lower bound can reject
+	// a single ENTRY, but clock steps make time seeks and stops unsafe.
 	control.effectiveWindow = &explorerEffectiveWindow{query.AfterRealtimeUsec, query.BeforeRealtimeUsec}
 	page := &sourceTimePage{rowsOnly: query.StopWhenRowsFull}
 	if page.rowsOnly && query.Direction == DirectionForward {
@@ -2471,7 +2475,13 @@ func (r *Reader) currentExplorerRow(realtimeUsec uint64, stats *ExplorerStats, r
 	return row, nil
 }
 
-func (r *Reader) seekForExplorer(query ExplorerQuery) error {
+func (r *Reader) seekForExplorer(query ExplorerQuery, control *ExplorerControl) error {
+	if control != nil && control.sourcePage != nil {
+		if query.Direction == DirectionBackward {
+			return r.SeekTail()
+		}
+		return r.SeekHead()
+	}
 	anchor := query.Anchor
 	if !query.StopWhenRowsFull {
 		anchor = DefaultExplorerAnchor()

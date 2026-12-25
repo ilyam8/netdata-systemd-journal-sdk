@@ -2,9 +2,9 @@
 
 ## Status
 
-Status: completed
+Status: in-progress
 
-Sub-state: default Netdata paging validated in Go and Rust.
+Sub-state: PR 41 review fixes in Go and Rust.
 
 ## Requirements
 
@@ -228,3 +228,38 @@ implementation work in the approved scope.
 ## Regression Log
 
 None.
+
+## Regression - 2026-12-25
+
+The user requested three separate fixes, tests, benchmarks and publication
+on PR 41. The original cases missed commit clock steps, ordered short lags
+with compressed messages, and the counts when a tie group moves. The
+display rule and SOW-0195 remain unchanged.
+
+Pre-implementation gate ready. The public wrappers on ea288b4a showed
+
+1. A forward seek or backward stop skips the only in-window source event
+   after a clock step. File head and tail times are unsafe bounds too.
+   For default source files scan from the edge and reject early commits
+   per entry. Test both directions, data, full and delta.
+2. Searching for source time expanded 16,384 compressed messages for 200
+   rows. Use the source FIELD index for selection, keep recovery safe and
+   measure ordered, sparse and compressed pages including empty windows.
+3. The counter heap counts one shift even if the displaced row stays tied,
+   or several ties leave together. Account for retained ties when advancing
+   the boundary. Test both directions and the 1,922-row systemd fixture.
+
+Validate across both languages with focused regressions, shared wrapper
+comparisons, the query suites and the project checks. Protect cancellation,
+filtering, aggregates, stable ordering, observed paging and plain files.
+No new decision, dependency or wire change. Record only synthetic examples
+and public fixture aggregates.
+
+### Clock rollback
+
+The new rollback and file-tail tests failed in both languages on the
+reviewed head. Now all focused Go Netdata and Explorer tests and 37 Rust
+Netdata tests pass. Both wrappers returned the reference pages in both
+directions in four benchmark cases, including a narrow window over a
+clock step. With 8,192 entries the rollback case examined 13 candidates.
+Plain files and observed paging keep their previous seek and file rules.

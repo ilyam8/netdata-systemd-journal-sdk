@@ -3044,7 +3044,12 @@ fn file_cannot_affect_data_page(
     request: &NetdataRequest,
     order: &JournalFileOrderInfo,
 ) -> bool {
-    if !request.data_only || request.delta || request.tail || combined.rows.len() < request.limit {
+    if !request.data_only
+        || request.delta
+        || request.tail
+        || (!request.observed_time_paging && order.may_have_source_realtime)
+        || combined.rows.len() < request.limit
+    {
         return false;
     }
     // Merged rows are in page order.
@@ -3054,10 +3059,7 @@ fn file_cannot_affect_data_page(
     let slack = order.journal_vs_realtime_delta_usec;
     match request.direction {
         Direction::Backward => order.msg_last_realtime_usec < last.saturating_sub(slack),
-        Direction::Forward => {
-            (request.observed_time_paging || !order.may_have_source_realtime)
-                && order.msg_first_realtime_usec > last.saturating_add(slack)
-        }
+        Direction::Forward => order.msg_first_realtime_usec > last.saturating_add(slack),
     }
 }
 
@@ -3065,7 +3067,10 @@ fn journal_file_order_may_overlap_request(
     info: &JournalFileOrderInfo,
     request: &NetdataRequest,
 ) -> bool {
-    if info.msg_last_realtime_usec == 0 {
+    // Head and tail times need not be extrema after a wall-clock step.
+    if info.msg_last_realtime_usec == 0
+        || (!request.observed_time_paging && info.may_have_source_realtime)
+    {
         return true;
     }
 
@@ -3083,7 +3088,6 @@ fn journal_file_order_may_overlap_request(
         return false;
     }
     if !request.observed_time_paging
-        && !info.may_have_source_realtime
         && request
             .before_realtime_usec
             .is_some_and(|before| first > before)
@@ -5130,6 +5134,63 @@ mod tests {
                 ["row-170000000"]
             );
             assert_eq!(response_histogram_total(&response, "histogram", "test"), 1);
+        }
+    }
+
+    #[test]
+    fn netdata_delayed_clock_rollback() {
+        for times in [
+            &[1, 6, 3, 4, 7, 8, 9][..],
+            &[1, 6, 13, 14, 4, 15, 16],
+            &[1, 6, 2],
+        ] {
+            let dir = TempDir::new().unwrap();
+            let mut rows: Vec<_> = times.iter().map(|sec| (sec * 1_000_000, 0)).collect();
+            rows[1].1 = 5_500_000;
+            write_delayed_journal(&dir.path().join("a.journal"), 5, &rows);
+            for direction in ["forward", "backward"] {
+                for mode in ["data", "delta", "full"] {
+                    let response = run_netdata_contract_request(
+                        dir.path(),
+                        json!({
+                            "after": 1_700_000_005, "before": 1_700_000_006, "last": 2, "direction": direction,
+                            "data_only": mode != "full", "delta": mode == "delta", "sampling": 0,
+                        }),
+                    );
+                    assert_eq!(
+                        response_column_strings(&response, "MESSAGE"),
+                        ["row-6000000"],
+                        "{times:?} {direction} {mode}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn netdata_delayed_rolled_back_file_tail() {
+        let dir = TempDir::new().unwrap();
+        write_delayed_journal(
+            &dir.path().join("a.journal"),
+            5,
+            &[(200_000_000, 190_000_000), (1_000_000, 0)],
+        );
+        write_page_journal(
+            &dir.path().join("b.journal"),
+            6,
+            &[180_000_000, 181_000_000],
+        );
+        for after in [1_700_000_000, 1_700_000_175] {
+            let response = run_netdata_contract_request(
+                dir.path(),
+                json!({
+                    "after": after, "before": 1_700_000_195, "last": 2, "direction": "backward", "data_only": true,
+                }),
+            );
+            assert_eq!(
+                response_column_strings(&response, "MESSAGE"),
+                ["row-200000000", "row-181000000"]
+            );
         }
     }
 

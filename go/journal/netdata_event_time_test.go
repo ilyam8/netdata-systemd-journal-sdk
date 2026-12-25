@@ -211,6 +211,41 @@ func TestNetdataDelayedFileAndWindow(t *testing.T) {
 	}
 }
 
+func TestNetdataDelayedClockRollback(t *testing.T) {
+	for _, times := range [][]uint64{{1, 6, 3, 4, 7, 8, 9}, {1, 6, 13, 14, 4, 15, 16}, {1, 6, 2}} {
+		dir := t.TempDir()
+		var rows [][2]uint64
+		for _, sec := range times {
+			rows = append(rows, [2]uint64{sec * 1_000_000, 0})
+		}
+		rows[1][1] = 5_500_000
+		writeDelayedJournal(t, dir, "a.journal", rows)
+		for _, direction := range []string{"forward", "backward"} {
+			for _, mode := range []string{"data", "delta", "full"} {
+				t.Run(fmt.Sprintf("%v/%s/%s", times, direction, mode), func(t *testing.T) {
+					response := runNetdataContractRequest(t, dir, map[string]any{
+						"after": 1_700_000_005, "before": 1_700_000_006, "last": 2, "direction": direction,
+						"data_only": mode != "full", "delta": mode == "delta", "sampling": 0,
+					})
+					assertStringSlice(t, responseColumnStrings(t, response, "MESSAGE"), []string{"row-6000000"})
+				})
+			}
+		}
+	}
+}
+
+func TestNetdataDelayedRolledBackFileTail(t *testing.T) {
+	dir := t.TempDir()
+	writeDelayedJournal(t, dir, "a.journal", [][2]uint64{{200_000_000, 190_000_000}, {1_000_000, 0}})
+	writeDelayedJournal(t, dir, "b.journal", [][2]uint64{{180_000_000, 0}, {181_000_000, 0}})
+	for _, after := range []int{1_700_000_000, 1_700_000_175} {
+		response := runNetdataContractRequest(t, dir, map[string]any{
+			"after": after, "before": 1_700_000_195, "last": 2, "direction": "backward", "data_only": true,
+		})
+		assertStringSlice(t, responseColumnStrings(t, response, "MESSAGE"), []string{"row-200000000", "row-181000000"})
+	}
+}
+
 func TestNetdataDelayedBoundaryTies(t *testing.T) {
 	dir := t.TempDir()
 	// A better row displaces one of the tied winners, then moves the boundary again.

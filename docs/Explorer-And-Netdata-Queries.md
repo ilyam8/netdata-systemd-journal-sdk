@@ -154,7 +154,9 @@ field in each journal. When it can occur, they select by effective time
 before merging the files. A page can include extra rows tied at its boundary.
 
 A learned delay cannot rule out a later commit. These files can require a
-scan to the end of the journal, even for an older window or a small page.
+scan of the entire journal, even for an older window or a small page.
+After a wall-clock change, an earlier position can hold a newer entry.
+The SDK therefore checks each candidate against the time window.
 The SDK skips sampling in those files so it can check every potential
 winner. Files without the field keep their usual early stops and sampling.
 

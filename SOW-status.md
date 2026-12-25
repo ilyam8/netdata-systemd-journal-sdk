@@ -7,7 +7,7 @@ is `.agents/sow/SOW-status.md`; if summaries differ, the canonical ledger wins.
 
 ## Current
 
-None.
+- SOW-0194 - Reopened for PR 41 paging regressions in Go and Rust.
 
 ## Pending
 
@@ -30,8 +30,6 @@ None.
 
 ## Done
 
-- `SOW-0194-20261225-delayed-source-time-paging.md` - completed. Go and Rust
-  select delayed journal entries by effective time in both directions.
 - `SOW-0193-20261225-forward-page-file-order.md` - completed. Go and Rust
   preserve tied rows when paging through overlapping files.
 - `SOW-0192-20261225-rust-one-open-per-file.md` - completed.
