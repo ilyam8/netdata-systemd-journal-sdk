@@ -4,7 +4,7 @@
 
 Status: completed
 
-Sub-state: the Go part is implemented, validated and reviewed. Rust follows in SOW-0192 (decision D1).
+Sub-state: Go source compatibility restored. SOW-0192 covers Rust.
 
 ## Requirements
 
@@ -80,6 +80,10 @@ Risks:
 
 Status: ready
 
+For the Go compatibility fix, apply the dated regression plan at the end of
+this SOW. The user requested the same separation as Rust, a separate local
+commit and a push of both follow-ups to the PR branch.
+
 Problem / root-cause model:
 
 - One open for each row, an open whose cost grows with the file, and a search by
@@ -92,8 +96,8 @@ Evidence reviewed:
 
 Affected contracts and surfaces:
 
-- Netdata Function responses of the Go SDK. No exported API changes;
-  `ExplorerRow` gains unexported fields.
+- Netdata Function responses of the Go SDK. Preserve the exported row shape.
+  The regression section below supersedes the original metadata layout.
 
 Existing patterns to reuse:
 
@@ -300,3 +304,57 @@ offsets. A row never shows the fields of another entry.
 - SOW-0192: the same change in Rust.
 - SOW-0167 keeps the general cost of a Go open. This change removes it only for
   the rows of a page.
+
+## Regression - 2026-12-25
+
+The user requested restoring Go source compatibility while keeping the
+one-open-per-file optimization. The change in `go/journal/explorer.go`
+added two private fields to the exported `ExplorerRow`. A separate Go
+client using `journal.ExplorerRow{1, "cursor", nil}` compiled at 9815f1d4
+but failed at bf3ef327 and 742f80a8 with too few values. Internal tests
+and response comparisons missed the failure because they did not compile
+an external positional literal.
+
+Plan and risks
+
+- Restore the original public row. Return the file ID and selected offsets
+  alongside the private cursor-only result, following SOW-0192. Associate
+  them with private Netdata rows before merging and sorting. A normal
+  Explorer query must not allocate the extra list.
+- Keep one offset per returned row on traversal, index and comparison paths.
+  Compare returns the indexed pass. Do not mix its offsets with traversal.
+  Preserve the ID and cursor checks and the handling of unavailable rows.
+- Test the external Go contract and verify selection, grouping, expansion
+  and ordering with synthetic journals. Run the Go suite, targeted race
+  checks, comparison against the Rust wrapper, duplication and audit.
+- Rust already separates the positions. The query behavior, public docs
+  and product scope stay unchanged. Update both status ledgers. No new
+  decisions or external source references are needed.
+
+Fix and validation
+
+- The private cursor-only result carries one file ID and a slice of ENTRY
+  offsets. The merge attaches each position to its Netdata row before
+  sorting and trimming. Public Explorer calls collect payloads directly.
+- Self-review traced both scan loops to the same row append. Compare runs
+  two scans, so it resets the offset slice before the indexed scan whose
+  rows it returns. A backward, limited Compare test checks the number of
+  offsets and reopens and expands the selected rows in order. File ID and
+  cursor checks, partial responses and grouping by path remain intact.
+- The external-package literal failed to compile before the fix and passed
+  afterward. A standalone client also compiled and ran. To check for
+  similar changes, compared `go doc -all ./journal` with 9815f1d4. The
+  outputs were identical.
+- From `go/`, `go test -count=1 ./...` and `go test -race -count=1 ./journal
+  -run 'Test(Netdata|QueryCloses|Explorer)'` passed. Journal vet passed
+  locally and for Linux amd64. The Windows amd64 journal tests compiled.
+  Formatting, duplication and whitespace checks passed.
+- Compared 28 queries with the original Go PR and the Rust follow-up
+  using the Function wrappers. All matched, including interleaved files,
+  compression and backward clocks. Both peers passed all four scenarios
+  in `tests/netdata_function/run_anchor_regression.py`.
+- Used synthetic files and recorded no private data. No new dependency,
+  format, public behavior or operational change requires updates to
+  `AGENTS.md`, project skills, specs, README, docs or help. Updated both
+  SOW ledgers. The SOW audit reported `SOW initialization complete and
+  clean`. No open findings remain for this regression.

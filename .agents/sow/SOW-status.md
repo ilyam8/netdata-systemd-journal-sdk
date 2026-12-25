@@ -115,8 +115,9 @@ None.
   during expansion. Unavailable rows retain their positions as in Go.
 
 - SOW-0191 - Read The Rows Of A Page With One Open Per File: completed
-  2026-12-25. A Go Netdata query opens each file of the page once and reads its
-  rows at their recorded offsets. SOW-0192 completed the Rust follow-up.
+  2026-12-25. Go opens each file once during page expansion. Keeping row
+  locations private restores three-value `ExplorerRow` literals. SOW-0192
+  completed the Rust follow-up.
 
 - SOW-0189 - v0.12.0 Release Preparation: completed 2026-12-24 in the release
   PR. Versions, install examples and upgrade notes for the SOW-0188 full-disk

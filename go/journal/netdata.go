@@ -743,8 +743,10 @@ func (r netdataRequest) distinctFilterFields() int {
 }
 
 type netdataLocatedRow struct {
-	FilePath string
-	Row      ExplorerRow
+	FilePath    string
+	FileID      UUID
+	EntryOffset uint64
+	Row         ExplorerRow
 }
 
 type netdataCombinedResult struct {
@@ -1157,15 +1159,20 @@ func histogramBucketCountForNetdataQuery(query ExplorerQuery) int {
 	return len(histogram.Buckets)
 }
 
-func (c *netdataCombinedResult) merge(path string, result ExplorerResult, direction Direction, limit int) error {
+func (c *netdataCombinedResult) merge(path string, result explorerCursorRows, direction Direction, limit int) error {
 	if result.Histogram != nil {
 		if err := mergeExplorerHistogram(&c.Histogram, *result.Histogram); err != nil {
 			return err
 		}
 	}
 	c.mergeStats(result.Stats)
-	for _, row := range result.Rows {
-		c.Rows = append(c.Rows, netdataLocatedRow{FilePath: path, Row: row})
+	for i, row := range result.Rows {
+		c.Rows = append(c.Rows, netdataLocatedRow{
+			FilePath:    path,
+			FileID:      result.fileID,
+			EntryOffset: result.entryOffsets[i],
+			Row:         row,
+		})
 	}
 	for field := range result.ColumnFields {
 		c.ColumnFields[field] = struct{}{}
@@ -1237,7 +1244,7 @@ func (c *netdataCombinedResult) expandFileRows(path string, rows []int, readerOp
 	}
 	defer reader.Close()
 	for _, i := range rows {
-		payloads, err := readRowPayloads(reader, c.Rows[i].Row)
+		payloads, err := readRowPayloads(reader, &c.Rows[i])
 		if err != nil {
 			rowErrors[i] = err
 			continue
@@ -1359,17 +1366,17 @@ var openRowReader = func(path string, options ReaderOptions) (*Reader, error) {
 	return openFileWithOptions(path, options, false)
 }
 
-func readRowPayloads(reader *Reader, row ExplorerRow) ([][]byte, error) {
+func readRowPayloads(reader *Reader, located *netdataLocatedRow) ([][]byte, error) {
 	// A rotation can put a new file at the path after the row was selected.
-	if reader.header.fileID != row.fileID {
+	if reader.header.fileID != located.FileID {
 		return nil, errRowUnavailable
 	}
-	entry, err := reader.readEntryAt(row.entryOffset)
+	entry, err := reader.readEntryAt(located.EntryOffset)
 	if err != nil {
 		return nil, err
 	}
 	// Another entry must never lend its fields to the row.
-	if entry.Cursor != row.Cursor {
+	if entry.Cursor != located.Row.Cursor {
 		return nil, errRowUnavailable
 	}
 	return entry.Payloads, nil
