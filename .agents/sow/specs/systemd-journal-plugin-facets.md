@@ -199,8 +199,8 @@ plugin keeps in its journal-file registry:
   plugin-compatible filename classification;
 - callers may provide per-file message first/last timestamps, file modified
   time, and learned journal-vs-source-realtime drift; the SDK uses them for
-  file selection, ordering, and per-file Explorer slack before falling back to
-  journal headers and filesystem metadata;
+  file selection, ordering, and per-file Explorer slack where commit-time
+  bounds are safe, falling back to headers and filesystem metadata;
 - when `_SOURCE_REALTIME_TIMESTAMP` shows a larger commit-vs-source-realtime
   gap during traversal, the SDK reports the capped learned value back through
   the state hook so Netdata can persist it in its registry.
@@ -470,6 +470,23 @@ matches the Netdata UI one-anchor assumption
   entries are beyond the last row of the page, by its header times and slack.
   Each file is decided separately: in a forward query a file that starts late
   can come before a long one that starts early.
+- In default paging, an earlier source time can put even the newest file
+  inside the window or ahead of the last row of a forward page. The SDK
+  checks the FIELD hash table when selecting files and at scan time.
+  Where the field may occur, the SDK applies the upper bound to effective
+  time. Neither learned drift nor the plugin's two-minute cap proves a
+  safe upper bound on commit time. The lower commit bound remains safe.
+- Each such scan keeps the best `last` eligible positions plus all ties at
+  the current boundary. A heap tracks that boundary. Only surviving
+  positions need formatted cursors. The normal merge and deferred payload
+  expansion then run unchanged. For plain data pages, a backward scan can
+  skip a row committed strictly below a full page. A forward scan can skip
+  a later row if a bounded walk of the source FIELD's DATA postings proves
+  that it has no source time. An incomplete walk never excludes a row.
+- Sampling or a periodic stop based on commit time could discard a delayed
+  winner. These files bypass both, including for analysis and delta queries.
+  This can cost a full scan. The caller still receives capped drift updates.
+  Observed-time mode keeps its separate commit-time cursor and scan rules.
 - The implementation does not introduce a new request key or response
   cursor token. The existing scalar `anchor` request shape and the existing
   response columns remain the wire contract.

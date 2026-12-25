@@ -11,6 +11,8 @@ None.
 
 ## Pending
 
+- SOW-0195 - Netdata scalar anchor boundaries. Track duplicate display
+  collisions and the empty backward interval at the lower bound.
 - SOW-0190 - v0.12.0 Publication: open; activates after the SOW-0189 PR merges.
 - SOW-0160 - Go XZ Reader Dictionary Allocation: open, not activated. Analysis
   done; the cost is the Go writer's 8 MiB declared XZ dictionary. No redesign
@@ -28,6 +30,8 @@ None.
 
 ## Done
 
+- `SOW-0194-20261225-delayed-source-time-paging.md` - completed. Go and Rust
+  select delayed journal entries by effective time in both directions.
 - `SOW-0193-20261225-forward-page-file-order.md` - completed. Go and Rust
   preserve tied rows when paging through overlapping files.
 - `SOW-0192-20261225-rust-one-open-per-file.md` - completed.

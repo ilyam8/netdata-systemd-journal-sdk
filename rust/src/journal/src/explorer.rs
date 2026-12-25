@@ -1,6 +1,6 @@
 use super::*;
 use journal_core::file::{DataObject, offset_array::InlinedCursor};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 const DEFAULT_HISTOGRAM_TARGET_BUCKETS: usize = 150;
@@ -306,8 +306,94 @@ pub struct ExplorerProgress {
     pub elapsed: Duration,
 }
 
+// The first limit slots hold the best rows. Extra boundary ties follow
+// those slots until the boundary moves. The final merge orders ties by
+// file and cursor, so we never have to format cursors for losing rows.
+#[derive(Default)]
+struct SourceTimePage {
+    rows_only: bool,
+    source_entries: Option<HashSet<NonZeroU64>>,
+    best: BinaryHeap<(u64, usize)>,
+    rows: Vec<SourceTimeRow>,
+}
+
+// Capture identity while positioned on the ENTRY. Format only the cursors
+// that survive the scan, even if every new row improves the page.
+struct SourceTimeRow {
+    timestamp: u64,
+    offset: NonZeroU64,
+    key: DirectoryEntryKey,
+}
+
+impl SourceTimePage {
+    fn offer(&mut self, reader: &FileReader, query: &ExplorerQuery, timestamp: u64) -> Result<()> {
+        let Some((slot, trim)) = self.reserve(query, timestamp, self.rows.len()) else {
+            return Ok(());
+        };
+        let row = SourceTimeRow {
+            timestamp,
+            offset: reader.row.entry_offset().ok_or(SdkError::NoEntry)?,
+            key: reader.current_directory_entry_key()?,
+        };
+        if slot == self.rows.len() {
+            self.rows.push(row);
+        } else {
+            let displaced = std::mem::replace(&mut self.rows[slot], row);
+            if trim {
+                self.rows.truncate(query.limit);
+            } else {
+                self.rows.push(displaced);
+            }
+        }
+        Ok(())
+    }
+
+    fn can_skip(&self, query: &ExplorerQuery, commit: u64, offset: Option<NonZeroU64>) -> bool {
+        if !self.rows_only || query.limit == 0 || self.best.len() < query.limit {
+            return false;
+        }
+        // An earlier source time can only move an entry toward a forward page.
+        let boundary = self.best.peek().unwrap().0;
+        match query.direction {
+            Direction::Backward => commit < !boundary,
+            Direction::Forward => {
+                commit > boundary
+                    && self
+                        .source_entries
+                        .as_ref()
+                        .zip(offset)
+                        .is_some_and(|(entries, offset)| !entries.contains(&offset))
+            }
+        }
+    }
+
+    // Return the destination slot and whether old ties must be dropped.
+    fn reserve(
+        &mut self,
+        query: &ExplorerQuery,
+        timestamp: u64,
+        count: usize,
+    ) -> Option<(usize, bool)> {
+        let rank = match query.direction {
+            Direction::Forward => timestamp,
+            Direction::Backward => !timestamp,
+        };
+        if self.best.len() < query.limit {
+            self.best.push((rank, count));
+            return Some((count, false));
+        }
+        let &(worst, slot) = self.best.peek()?;
+        if rank >= worst {
+            return (rank == worst).then_some((count, false));
+        }
+        *self.best.peek_mut()? = (rank, slot);
+        Some((slot, self.best.peek()?.0 != worst))
+    }
+}
+
 pub struct ExplorerControl<'a> {
-    pub(crate) observed_window: Option<(Option<u64>, Option<u64>)>,
+    source_page: Option<SourceTimePage>,
+    pub(crate) effective_window: Option<(Option<u64>, Option<u64>)>,
     deadline: Option<Instant>,
     cancellation: Option<&'a dyn Fn() -> bool>,
     progress: Option<&'a mut dyn FnMut(ExplorerProgress)>,
@@ -325,7 +411,8 @@ impl<'a> ExplorerControl<'a> {
     pub fn new() -> Self {
         let now = Instant::now();
         Self {
-            observed_window: None,
+            effective_window: None,
+            source_page: None,
             deadline: None,
             cancellation: None,
             progress: None,
@@ -1192,6 +1279,68 @@ fn bounded_positive_proportion(value: f64) -> Option<f64> {
 }
 
 impl FileReader {
+    // For sparse source times, remember just the ENTRY postings. A large or
+    // unreadable index falls back to checking each candidate in the scan.
+    fn sparse_source_entries(&self, mut budget: u64) -> Option<HashSet<NonZeroU64>> {
+        self.inner.with_file(|file| {
+            if file.recovery_status().incomplete() {
+                return None;
+            }
+            let mut entries = HashSet::new();
+            for item in file
+                .field_data_objects_with_offsets(SOURCE_REALTIME_FIELD)
+                .ok()?
+            {
+                let (_, data) = item.ok()?;
+                let count = data.header.n_entries?.get();
+                budget = budget.checked_sub(count)?;
+                let cursor = file.reader_inlined_cursor(&data.header).ok()?;
+                drop(data);
+                let mut seen = 0;
+                indexed_visit_entries(file, cursor, |offset| {
+                    entries.insert(offset);
+                    seen += 1;
+                    Ok(())
+                })
+                .ok()?;
+                if seen != count {
+                    return None;
+                }
+            }
+            (!entries.is_empty()).then_some(entries)
+        })
+    }
+
+    pub(super) fn select_by_source_time(
+        &self,
+        query: &mut ExplorerQuery,
+        control: &mut ExplorerControl<'_>,
+    ) {
+        // Only the lower bound is safe for seeking. Check the upper bound
+        // after reading the source time, which never exceeds commit time.
+        control.effective_window =
+            Some((query.after_realtime_usec, query.before_realtime_usec.take()));
+        let mut page = SourceTimePage {
+            rows_only: query.stop_when_rows_full,
+            ..Default::default()
+        };
+        if page.rows_only && query.direction == Direction::Forward {
+            page.source_entries = self.sparse_source_entries(query.stop_when_rows_full_check_every);
+        }
+        control.source_page = Some(page);
+        query.realtime_slack_usec = 0;
+        query.stop_when_rows_full = false;
+        query.sampling = None;
+    }
+
+    // Only a successful negative FIELD lookup rules out delayed entries.
+    pub(super) fn may_have_source_realtime(&self) -> bool {
+        self.inner.with_file(|file| {
+            file.field_hash_table_ref().is_none()
+                || !matches!(file.field_head_data_offset(SOURCE_REALTIME_FIELD), Ok(None))
+        })
+    }
+
     pub fn explore(&mut self, query: &ExplorerQuery) -> Result<ExplorerResult> {
         self.explore_with_strategy(query, ExplorerStrategy::Traversal)
     }
@@ -1230,12 +1379,25 @@ impl FileReader {
         control: &mut ExplorerControl<'_>,
     ) -> Result<CursorRows> {
         let mut offsets = Vec::new();
-        let result = self.explore_with_strategy_and_payload_mode(
+        let mut result = self.explore_with_strategy_and_payload_mode(
             query,
             strategy,
             &mut ExplorerRowPayloadMode::CursorOnly(&mut offsets),
             Some(control),
         )?;
+        if let Some(page) = control.source_page.take() {
+            result.rows.reserve(page.rows.len());
+            offsets.reserve(page.rows.len());
+            for row in page.rows {
+                result.rows.push(ExplorerRow {
+                    realtime_usec: row.timestamp,
+                    cursor: format_cursor_from_key(row.key),
+                    payloads: Vec::new(),
+                });
+                offsets.push(row.offset);
+            }
+            result.stats.rows_returned = result.rows.len() as u64;
+        }
         debug_assert_eq!(result.rows.len(), offsets.len());
         Ok(CursorRows {
             result,
@@ -1549,13 +1711,16 @@ impl FileReader {
         query: &ExplorerQuery,
         rows_seen: &mut u64,
         stats: &ExplorerStats,
-        control: Option<&mut ExplorerControl<'_>>,
+        mut control: Option<&mut ExplorerControl<'_>>,
     ) -> Result<ExplorerLoopStep> {
         if !self.step_for_explorer(query.direction)? {
             return Ok(ExplorerLoopStep::Stop);
         }
         *rows_seen = rows_seen.saturating_add(1);
-        if control.is_some_and(|control| control.should_stop_after_rows(*rows_seen, stats)) {
+        if control
+            .as_deref_mut()
+            .is_some_and(|control| control.should_stop_after_rows(*rows_seen, stats))
+        {
             return Ok(ExplorerLoopStep::Stop);
         }
         let Some(metadata) = self.row.metadata() else {
@@ -1564,7 +1729,13 @@ impl FileReader {
         if stop_by_commit_time(query, metadata.realtime) {
             return Ok(ExplorerLoopStep::Stop);
         }
-        if skip_by_commit_time(query, metadata.realtime) {
+        if skip_by_commit_time(query, metadata.realtime)
+            || control
+                .and_then(|c| c.source_page.as_ref())
+                .is_some_and(|page| {
+                    page.can_skip(query, metadata.realtime, self.row.entry_offset())
+                })
+        {
             return Ok(ExplorerLoopStep::Skip);
         }
         Ok(ExplorerLoopStep::Row(ExplorerRowFrame {
@@ -1605,7 +1776,7 @@ impl FileReader {
     ) -> Option<u64> {
         let effective_realtime = effective_realtime_from_scan(scan.timestamp, commit_realtime);
         record_source_realtime_delta(stats, scan.timestamp, commit_realtime);
-        let in_window = match control.and_then(|c| c.observed_window) {
+        let in_window = match control.and_then(|c| c.effective_window) {
             Some((after, before)) => {
                 after.is_none_or(|v| effective_realtime >= v)
                     && before.is_none_or(|v| effective_realtime <= v)
@@ -1621,8 +1792,15 @@ impl FileReader {
         result: &mut ExplorerResult,
         row_payload_mode: &mut ExplorerRowPayloadMode<'_>,
         effective_realtime: u64,
+        control: Option<&mut ExplorerControl<'_>>,
     ) -> Result<()> {
-        if row_within_anchor(query, effective_realtime) && result.rows.len() < query.limit {
+        if query.limit == 0 || !row_within_anchor(query, effective_realtime) {
+            return Ok(());
+        }
+        if let Some(page) = control.and_then(|c| c.source_page.as_mut()) {
+            return page.offer(self, query, effective_realtime);
+        }
+        if result.rows.len() < query.limit {
             result.rows.push(self.current_explorer_row(
                 effective_realtime,
                 &mut result.stats,
@@ -1639,7 +1817,7 @@ impl FileReader {
         result: &mut ExplorerResult,
         row_payload_mode: &mut ExplorerRowPayloadMode<'_>,
         scanned: MainScannedRow<'_>,
-        control: Option<&mut ExplorerControl<'_>>,
+        mut control: Option<&mut ExplorerControl<'_>>,
     ) -> Result<bool> {
         let page_time = scanned.page_time(control.as_deref());
         if query.debug_collect_column_fields_by_row_traversal {
@@ -1648,6 +1826,7 @@ impl FileReader {
         record_last_realtime(&mut result.stats, scanned.commit_realtime);
         result.stats.rows_matched = result.stats.rows_matched.saturating_add(1);
         let stop_after_matched_row = control
+            .as_deref_mut()
             .is_some_and(|control| control.emit_matched_row(page_time, result.stats.rows_matched));
         for value_index in scanned.deferred_values {
             accumulator.apply_value(
@@ -1661,7 +1840,7 @@ impl FileReader {
             scanned.effective_realtime,
             &mut result.stats,
         );
-        self.push_explorer_row_if_wanted(query, result, row_payload_mode, page_time)?;
+        self.push_explorer_row_if_wanted(query, result, row_payload_mode, page_time, control)?;
         Ok(stop_after_matched_row
             || should_stop_when_rows_full(
                 query,
@@ -1790,15 +1969,19 @@ impl FileReader {
         row_payload_mode: &mut ExplorerRowPayloadMode<'_>,
         mode: CombinedScanMode,
         scanned: MainScannedRow<'_>,
-        control: Option<&mut ExplorerControl<'_>>,
+        mut control: Option<&mut ExplorerControl<'_>>,
     ) -> Result<bool> {
         let page_time = scanned.page_time(control.as_deref());
         if query.debug_collect_column_fields_by_row_traversal {
             result.column_fields.extend(scanned.scan.column_fields);
         }
         record_last_realtime(&mut result.stats, scanned.commit_realtime);
-        let stop_after_matched_row =
-            update_combined_matched_stats(&mut result.stats, mode, page_time, control);
+        let stop_after_matched_row = update_combined_matched_stats(
+            &mut result.stats,
+            mode,
+            page_time,
+            control.as_deref_mut(),
+        );
         let value_realtime = query
             .histogram
             .is_some()
@@ -1816,7 +1999,7 @@ impl FileReader {
         if mode.include_facets {
             accumulator.finish_facet_row(scanned.row_id, &mut result.stats);
         }
-        self.push_explorer_row_if_wanted(query, result, row_payload_mode, page_time)?;
+        self.push_explorer_row_if_wanted(query, result, row_payload_mode, page_time, control)?;
         Ok(stop_after_matched_row
             || should_stop_when_rows_full(
                 query,
@@ -2197,7 +2380,7 @@ struct MainScannedRow<'a> {
 }
 impl MainScannedRow<'_> {
     fn page_time(&self, control: Option<&ExplorerControl<'_>>) -> u64 {
-        if control.is_some_and(|c| c.observed_window.is_some()) {
+        if control.is_some_and(|c| c.effective_window.is_some() && c.source_page.is_none()) {
             self.commit_realtime
         } else {
             self.effective_realtime

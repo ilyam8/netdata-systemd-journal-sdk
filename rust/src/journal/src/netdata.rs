@@ -518,12 +518,12 @@ where
             };
             combined.matched_files = combined.matched_files.saturating_add(1);
             combined.matched_paths.push(path.clone());
-            let query = request.file_query(files.len(), reader.header(), &file.order);
+            let mut query = request.file_query(files.len(), reader.header(), &file.order);
             collect_column_fields_for_file(&mut reader, request, path, &mut combined);
             let explored = self.explore_single_file(
                 &mut reader,
                 request,
-                &query,
+                &mut query,
                 deadline,
                 options,
                 &combined,
@@ -583,7 +583,7 @@ where
         &self,
         reader: &mut FileReader,
         request: &NetdataRequest,
-        query: &ExplorerQuery,
+        query: &mut ExplorerQuery,
         deadline: Option<Instant>,
         options: &mut NetdataFunctionRunOptions<'_>,
         combined: &CombinedResult,
@@ -598,15 +598,25 @@ where
             emit_explorer_progress(options, combined, explorer_progress, progress);
         };
         let mut control = ExplorerControl::new();
+        // Recheck the open file in case it grew or rotated since selection.
+        let source_page = !request.observed_time_paging && reader.may_have_source_realtime();
         if request.observed_time_paging {
-            control.observed_window =
+            control.effective_window =
                 Some((request.after_realtime_usec, request.before_realtime_usec));
         }
         control.set_deadline(deadline);
         control.set_cancellation_callback(cancellation_callback);
         control.set_progress_interval(progress_interval);
         control.set_progress_callback(Some(&mut explorer_progress));
-        control.set_sampling_state(sampling_state);
+        if source_page {
+            if query.stop_when_rows_full && query.direction == Direction::Forward {
+                query.after_realtime_usec =
+                    tail_after_realtime_bound(query.after_realtime_usec, query.anchor);
+            }
+            reader.select_by_source_time(query, &mut control);
+        } else {
+            control.set_sampling_state(sampling_state);
+        }
         let mut candidate_row =
             |realtime_usec| page_window.borrow().candidate_to_keep(realtime_usec);
         control.set_candidate_row_callback(Some(&mut candidate_row));
@@ -617,6 +627,7 @@ where
                 realtime_usec,
                 rows_matched,
                 realtime_delta_usec,
+                source_page,
             )
         };
         control.set_matched_row_callback(Some(&mut matched_row));
@@ -2001,17 +2012,17 @@ impl NetdataPageWindow {
                 }
                 let Some(Reverse(oldest)) = heap.peek().copied() else {
                     heap.push(Reverse(realtime_usec));
-                    self.refresh_retained_bounds();
+                    self.add_retained_bound(realtime_usec);
                     return;
                 };
                 if realtime_usec < oldest {
                     self.skips_after = self.skips_after.saturating_add(1);
                     return;
                 }
-                heap.pop();
-                heap.push(Reverse(realtime_usec));
-                self.refresh_retained_bounds();
                 if realtime_usec > oldest {
+                    *heap.peek_mut().unwrap() = Reverse(realtime_usec);
+                    self.oldest_retained_usec = heap.peek().map(|value| value.0);
+                    self.add_retained_bound(realtime_usec);
                     self.shifts = self.shifts.saturating_add(1);
                 }
             }
@@ -2023,17 +2034,17 @@ impl NetdataPageWindow {
                 }
                 let Some(newest) = heap.peek().copied() else {
                     heap.push(realtime_usec);
-                    self.refresh_retained_bounds();
+                    self.add_retained_bound(realtime_usec);
                     return;
                 };
                 if realtime_usec > newest {
                     self.skips_before = self.skips_before.saturating_add(1);
                     return;
                 }
-                heap.pop();
-                heap.push(realtime_usec);
-                self.refresh_retained_bounds();
                 if realtime_usec < newest {
+                    *heap.peek_mut().unwrap() = realtime_usec;
+                    self.newest_retained_usec = heap.peek().copied();
+                    self.add_retained_bound(realtime_usec);
                     self.shifts = self.shifts.saturating_add(1);
                 }
             }
@@ -2057,21 +2068,6 @@ impl NetdataPageWindow {
             self.newest_retained_usec
                 .map_or(realtime_usec, |current| current.max(realtime_usec)),
         );
-    }
-
-    fn refresh_retained_bounds(&mut self) {
-        let (oldest, newest) = match &self.heap {
-            NetdataPageHeap::Backward(heap) => heap
-                .iter()
-                .map(|Reverse(usec)| *usec)
-                .fold((None, None), retained_bounds_fold),
-            NetdataPageHeap::Forward(heap) => heap
-                .iter()
-                .copied()
-                .fold((None, None), retained_bounds_fold),
-        };
-        self.oldest_retained_usec = oldest;
-        self.newest_retained_usec = newest;
     }
 
     fn entry_within_anchor(&mut self, realtime_usec: u64) -> bool {
@@ -2177,16 +2173,6 @@ impl NetdataPageWindow {
             _ => false,
         }
     }
-}
-
-fn retained_bounds_fold(
-    (oldest, newest): (Option<u64>, Option<u64>),
-    realtime_usec: u64,
-) -> (Option<u64>, Option<u64>) {
-    (
-        Some(oldest.map_or(realtime_usec, |current| current.min(realtime_usec))),
-        Some(newest.map_or(realtime_usec, |current| current.max(realtime_usec))),
-    )
 }
 
 impl CombinedResult {
@@ -2899,11 +2885,13 @@ fn delta_scan_can_stop(
     realtime_usec: u64,
     rows_matched: u64,
     realtime_delta_usec: u64,
+    source_page: bool,
 ) -> bool {
     let mut page_window = page_window.borrow_mut();
     page_window.observe(realtime_usec);
     // Exact delta aggregates include matches beyond the retained rows.
     !request.observed_time_paging
+        && !source_page
         && request.data_only
         && request.delta
         && rows_matched % DATA_ONLY_CHECK_EVERY_ROWS == 0
@@ -3066,7 +3054,10 @@ fn file_cannot_affect_data_page(
     let slack = order.journal_vs_realtime_delta_usec;
     match request.direction {
         Direction::Backward => order.msg_last_realtime_usec < last.saturating_sub(slack),
-        Direction::Forward => order.msg_first_realtime_usec > last.saturating_add(slack),
+        Direction::Forward => {
+            (request.observed_time_paging || !order.may_have_source_realtime)
+                && order.msg_first_realtime_usec > last.saturating_add(slack)
+        }
     }
 }
 
@@ -3092,6 +3083,7 @@ fn journal_file_order_may_overlap_request(
         return false;
     }
     if !request.observed_time_paging
+        && !info.may_have_source_realtime
         && request
             .before_realtime_usec
             .is_some_and(|before| first > before)
@@ -4071,6 +4063,7 @@ fn dedup_journal_files_by_canonical_path(files: &mut Vec<PathBuf>) {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct JournalFileOrderInfo {
+    may_have_source_realtime: bool,
     msg_first_realtime_usec: u64,
     msg_last_realtime_usec: u64,
     file_last_modified_usec: u64,
@@ -4098,6 +4091,7 @@ fn journal_file_order_info(
 
     let Ok(reader) = FileReader::open_with_options(path, reader_options) else {
         return JournalFileOrderInfo {
+            may_have_source_realtime: true,
             msg_first_realtime_usec: 0,
             msg_last_realtime_usec: file_last_modified_usec,
             file_last_modified_usec,
@@ -4118,6 +4112,7 @@ fn journal_file_order_info(
             }
         });
     JournalFileOrderInfo {
+        may_have_source_realtime: reader.may_have_source_realtime(),
         msg_first_realtime_usec,
         msg_last_realtime_usec,
         file_last_modified_usec,
@@ -5036,24 +5031,156 @@ mod tests {
     }
 
     fn write_page_journal(path: &Path, file_id: u8, times: &[u64]) {
+        let entries: Vec<_> = times.iter().map(|&commit| (commit, 0)).collect();
+        write_delayed_journal(path, file_id, &entries);
+    }
+
+    fn write_delayed_journal(path: &Path, file_id: u8, times: &[(u64, u64)]) {
         let repo_file = RepoFile::from_path(path).unwrap();
         let options = JournalFileOptions::new(test_uuid(1), test_uuid(2), test_uuid(3))
             .with_file_id(test_uuid(file_id))
             .with_data_hash_table_buckets(64);
         let mut file = JournalFile::<MmapMut>::create(&repo_file, options).unwrap();
         let mut writer = JournalWriter::new(&mut file, 1, test_uuid(4)).unwrap();
-        for (index, time) in times.iter().enumerate() {
+        let with_service = times.iter().any(|&(_, source)| source != 0);
+        for (index, &(time, source)) in times.iter().enumerate() {
             let message = format!("MESSAGE=row-{time}");
+            let timestamp = format!("_SOURCE_REALTIME_TIMESTAMP={}", ROW_TIME + source);
+            let mut fields = vec![message.as_bytes()];
+            if with_service {
+                fields.push(b"SERVICE=test");
+            }
+            if source != 0 {
+                fields.push(timestamp.as_bytes());
+            }
             writer
-                .add_entry(
-                    &mut file,
-                    &[message.as_bytes()],
-                    ROW_TIME + time,
-                    index as u64 + 1,
-                )
+                .add_entry(&mut file, &fields, ROW_TIME + time, index as u64 + 1)
                 .unwrap();
         }
         file.sync().unwrap();
+    }
+
+    #[test]
+    fn netdata_delayed_systemd_journal() {
+        let dir = TempDir::new().unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../fixtures/systemd/test-data/no-rtc/system.journal.zst");
+        std::fs::copy(fixture, dir.path().join("system.journal.zst")).unwrap();
+        for direction in [Direction::Forward, Direction::Backward] {
+            // Compare a walk at the default page size with one large page.
+            let all = collect_netdata_pages(dir.path(), direction, 2000);
+            let pages = collect_netdata_pages(dir.path(), direction, 200);
+            assert_eq!(all.timestamps.len(), 1922);
+            assert_eq!(pages.timestamps.len(), all.timestamps.len());
+            // Every displayed timestamp in this single-file fixture is distinct.
+            let mut expected: HashMap<_, _> =
+                all.timestamps.into_iter().zip(all.messages).collect();
+            for (i, (timestamp, message)) in
+                pages.timestamps.into_iter().zip(pages.messages).enumerate()
+            {
+                assert!(
+                    expected.remove(&timestamp) == Some(message),
+                    "{direction:?}: missing, repeated or mismatched entry at row {i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn netdata_delayed_pages() {
+        let dir = TempDir::new().unwrap();
+        write_delayed_journal(
+            &dir.path().join("a.journal"),
+            5,
+            &[(10, 0), (20, 0), (21, 19), (40, 0)],
+        );
+        assert_eq!(
+            collect_netdata_pages(dir.path(), Direction::Forward, 2).messages,
+            ["row-21", "row-10", "row-40", "row-20"]
+        );
+        assert_eq!(
+            collect_netdata_pages(dir.path(), Direction::Backward, 2).messages,
+            ["row-40", "row-20", "row-21", "row-10"]
+        );
+    }
+
+    #[test]
+    fn netdata_delayed_file_and_window() {
+        let dir = TempDir::new().unwrap();
+        write_page_journal(&dir.path().join("a.journal"), 5, &[10_000_000, 20_000_000]);
+        write_delayed_journal(
+            &dir.path().join("b.journal"),
+            6,
+            &[(170_000_000, 15_000_000)],
+        );
+        assert_eq!(
+            collect_netdata_pages(dir.path(), Direction::Forward, 2).messages,
+            ["row-170000000", "row-10000000", "row-20000000"]
+        );
+        for direction in ["forward", "backward"] {
+            let response = run_netdata_contract_request(
+                dir.path(),
+                json!({
+                    "after": 1_700_000_011, "before": 1_700_000_016, "direction": direction,
+                    "facets": ["SERVICE"], "histogram": "SERVICE",
+                }),
+            );
+            assert_eq!(
+                response_column_strings(&response, "MESSAGE"),
+                ["row-170000000"]
+            );
+            assert_eq!(response_histogram_total(&response, "histogram", "test"), 1);
+        }
+    }
+
+    #[test]
+    fn netdata_delayed_boundary_ties() {
+        let dir = TempDir::new().unwrap();
+        // Displace a tied winner, then move the boundary again.
+        write_delayed_journal(
+            &dir.path().join("a.journal"),
+            5,
+            &[(30, 0), (31, 30), (32, 30), (33, 20), (34, 10), (35, 20)],
+        );
+        let pages = collect_netdata_pages(dir.path(), Direction::Forward, 2);
+        assert_eq!(
+            pages.timestamps,
+            [21, 20, 10, 32, 31, 30].map(|t| ROW_TIME + t)
+        );
+    }
+
+    #[test]
+    fn netdata_delayed_after_stop_check() {
+        let dir = TempDir::new().unwrap();
+        let mut rows: Vec<_> = (1..=128).map(|i| (i * 100_000, 0)).collect();
+        rows.push((12_900_000, 150_000));
+        write_delayed_journal(&dir.path().join("a.journal"), 5, &rows);
+        for mode in ["data", "delta", "full"] {
+            let response = run_netdata_contract_request(
+                dir.path(),
+                json!({
+                    "after": 1_700_000_000, "before": 1_700_000_020, "last": 2, "direction": "forward",
+                    "data_only": mode != "full", "delta": mode == "delta", "sampling": 4, "facets": ["SERVICE"],
+                }),
+            );
+            assert_eq!(
+                response_column_strings(&response, "MESSAGE"),
+                ["row-12900000", "row-100000"],
+                "{mode}"
+            );
+            if mode == "data" {
+                let stats = &response["_stats"]["sdk_explorer"];
+                assert_eq!(stats["rows_examined"], 3);
+                assert_eq!(stats["returned_row_expansions"], 2);
+            } else {
+                let key = if mode == "delta" {
+                    "facets_delta"
+                } else {
+                    "facets"
+                };
+                assert_eq!(response_facet_count(&response, key, "SERVICE", "test"), 129);
+            }
+        }
     }
 
     #[test]
@@ -5288,7 +5415,7 @@ mod tests {
         let mut anchor = None;
         for page in 0..100 {
             let mut request = json!({
-                "after": 1_700_000_000,
+                "after": 1_600_000_000,
                 "before": 1_800_000_000,
                 "last": page_size,
                 "direction": direction_name(direction),
@@ -6779,12 +6906,14 @@ mod tests {
     #[test]
     fn journal_file_order_matches_plugin_comparator_shape() {
         let older = JournalFileOrderInfo {
+            may_have_source_realtime: false,
             msg_first_realtime_usec: 100,
             msg_last_realtime_usec: 200,
             file_last_modified_usec: 200,
             journal_vs_realtime_delta_usec: NETDATA_JOURNAL_VS_REALTIME_DELTA_DEFAULT_USEC,
         };
         let newer = JournalFileOrderInfo {
+            may_have_source_realtime: false,
             msg_first_realtime_usec: 100,
             msg_last_realtime_usec: 300,
             file_last_modified_usec: 100,
@@ -6800,6 +6929,7 @@ mod tests {
         );
 
         let newer_mtime = JournalFileOrderInfo {
+            may_have_source_realtime: false,
             msg_first_realtime_usec: 100,
             msg_last_realtime_usec: 200,
             file_last_modified_usec: 300,
@@ -6811,6 +6941,7 @@ mod tests {
         );
 
         let newer_first = JournalFileOrderInfo {
+            may_have_source_realtime: false,
             msg_first_realtime_usec: 150,
             msg_last_realtime_usec: 200,
             file_last_modified_usec: 200,

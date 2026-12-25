@@ -140,6 +140,27 @@ selected time window has no values for the histogram field.
 
 The generic SDK Explorer stays separate from Netdata-specific response shaping.
 
+### Paging by timestamp
+
+By default, the Netdata function pages by `timestamp`. A positive
+`_SOURCE_REALTIME_TIMESTAMP` earlier than journal commit time wins.
+Otherwise the row uses commit time. A forward request selects the earliest
+matching timestamps after the anchor. A backward request selects the
+latest ones before it. Both return the page newest first.
+
+An entry committed at 21 seconds with a source time of 19 seconds belongs
+before a 20-second entry in a forward walk. Both SDKs check for the source
+field in each journal. When it can occur, they select by effective time
+before merging the files. A page can include extra rows tied at its boundary.
+
+A learned delay cannot rule out a later commit. These files can require a
+scan to the end of the journal, even for an older window or a small page.
+The SDK skips sampling in those files so it can check every potential
+winner. Files without the field keep their usual early stops and sampling.
+
+This applies to entries present during the query. A later write with a
+source time behind the current anchor needs a new query covering that time.
+
 ### Paging a single application journal by observed time
 
 Use Go `WithObservedTimePaging()` or Rust `with_observed_time_paging()` on the
@@ -181,5 +202,4 @@ matches after the page fills.
 Exact counts disable sampling. A later file can contain delayed entries for
 an older incident, so a full query may read newer files until it reaches the
 deadline or the end of the journal. Keep the journal retention
-bounded. The default systemd-compatible function continues to page by
-`timestamp` and uses its existing source-time slack and sampling.
+bounded.

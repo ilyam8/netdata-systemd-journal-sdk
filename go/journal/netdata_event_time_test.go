@@ -146,3 +146,110 @@ func TestNetdataObservedTimeCursorBelowBoundThreshold(t *testing.T) {
 		})
 	}
 }
+
+func writeDelayedJournal(t *testing.T, dir, file string, rows [][2]uint64) {
+	t.Helper()
+	var entries []explorerTestEntry
+	for _, row := range rows {
+		fields := [][]byte{fmt.Appendf(nil, "MESSAGE=row-%d", row[0]), []byte("SERVICE=test")}
+		if row[1] != 0 {
+			fields = append(fields, fmt.Appendf(nil, "_SOURCE_REALTIME_TIMESTAMP=%d", rowPayloadsTestTime+row[1]))
+		}
+		entries = append(entries, explorerTestEntry{rowPayloadsTestTime + row[0], fields})
+	}
+	if err := os.Rename(createExplorerRawJournal(t, entries), filepath.Join(dir, file)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNetdataDelayedSystemdJournal(t *testing.T) {
+	dir := t.TempDir()
+	const file = "system.journal.zst"
+	copyBoundaryFile(t, filepath.Join("..", "..", "fixtures", "systemd", "test-data", "no-rtc", file), filepath.Join(dir, file))
+	for _, direction := range []string{"forward", "backward"} {
+		// A single large page is the reference for a walk at the default page size.
+		all := collectNetdataPages(t, dir, direction, 2000)
+		pages := collectNetdataPages(t, dir, direction, 200)
+		if len(all.timestamps) != 1922 || len(pages.timestamps) != len(all.timestamps) {
+			t.Fatalf("%s: %d rows in one request, %d across pages, want 1922", direction, len(all.timestamps), len(pages.timestamps))
+		}
+		// Every displayed timestamp in this single-file fixture is distinct.
+		want := make(map[uint64]string)
+		for i, ts := range all.timestamps {
+			want[ts] = all.messages[i]
+		}
+		for i, ts := range pages.timestamps {
+			if message, ok := want[ts]; !ok || message != pages.messages[i] {
+				t.Fatalf("%s: missing, repeated or mismatched entry at row %d", direction, i)
+			}
+			delete(want, ts)
+		}
+	}
+}
+
+func TestNetdataDelayedPages(t *testing.T) {
+	dir := t.TempDir()
+	writeDelayedJournal(t, dir, "a.journal", [][2]uint64{{10, 0}, {20, 0}, {21, 19}, {40, 0}})
+	assertStringSlice(t, collectNetdataPages(t, dir, "forward", 2).messages, []string{"row-21", "row-10", "row-40", "row-20"})
+	assertStringSlice(t, collectNetdataPages(t, dir, "backward", 2).messages, []string{"row-40", "row-20", "row-21", "row-10"})
+}
+
+func TestNetdataDelayedFileAndWindow(t *testing.T) {
+	dir := t.TempDir()
+	writeDelayedJournal(t, dir, "a.journal", [][2]uint64{{10_000_000, 0}, {20_000_000, 0}})
+	writeDelayedJournal(t, dir, "b.journal", [][2]uint64{{170_000_000, 15_000_000}})
+	assertStringSlice(t, collectNetdataPages(t, dir, "forward", 2).messages, []string{"row-170000000", "row-10000000", "row-20000000"})
+	for _, direction := range []string{"forward", "backward"} {
+		response := runNetdataContractRequest(t, dir, map[string]any{
+			"after": 1_700_000_011, "before": 1_700_000_016, "direction": direction,
+			"facets": []any{"SERVICE"}, "histogram": "SERVICE",
+		})
+		assertStringSlice(t, responseColumnStrings(t, response, "MESSAGE"), []string{"row-170000000"})
+		if got := responseHistogramTotal(t, response, "histogram", "test"); got != 1 {
+			t.Fatalf("%s histogram total = %d, want 1", direction, got)
+		}
+	}
+}
+
+func TestNetdataDelayedBoundaryTies(t *testing.T) {
+	dir := t.TempDir()
+	// A better row displaces one of the tied winners, then moves the boundary again.
+	writeDelayedJournal(t, dir, "a.journal", [][2]uint64{{30, 0}, {31, 30}, {32, 30}, {33, 20}, {34, 10}, {35, 20}})
+	pages := collectNetdataPages(t, dir, "forward", 2)
+	assertUint64Slice(t, pages.timestamps, []uint64{
+		rowPayloadsTestTime + 21, rowPayloadsTestTime + 20, rowPayloadsTestTime + 10,
+		rowPayloadsTestTime + 32, rowPayloadsTestTime + 31, rowPayloadsTestTime + 30,
+	})
+}
+
+func TestNetdataDelayedAfterStopCheck(t *testing.T) {
+	dir := t.TempDir()
+	var rows [][2]uint64
+	for i := uint64(1); i <= 128; i++ {
+		rows = append(rows, [2]uint64{i * 100_000, 0})
+	}
+	writeDelayedJournal(t, dir, "a.journal", append(rows, [2]uint64{12_900_000, 150_000}))
+	for _, mode := range []string{"data", "delta", "full"} {
+		t.Run(mode, func(t *testing.T) {
+			response := runNetdataContractRequest(t, dir, map[string]any{
+				"after": 1_700_000_000, "before": 1_700_000_020, "last": 2, "direction": "forward",
+				"data_only": mode != "full", "delta": mode == "delta", "sampling": 4, "facets": []any{"SERVICE"},
+			})
+			assertStringSlice(t, responseColumnStrings(t, response, "MESSAGE"), []string{"row-12900000", "row-100000"})
+			if mode == "data" {
+				stats := anyMap(t, response["_stats"])["sdk_explorer"].(ExplorerStats)
+				if stats.RowsExamined != 3 || stats.ReturnedRowExpansions != 2 {
+					t.Fatalf("examined %d rows, expanded %d, want 3 and 2", stats.RowsExamined, stats.ReturnedRowExpansions)
+				}
+			} else {
+				field := "facets"
+				if mode == "delta" {
+					field = "facets_delta"
+				}
+				if n := responseFacetCount(t, response, field, "SERVICE", "test"); n != 129 {
+					t.Fatalf("facet count = %d, want 129", n)
+				}
+			}
+		})
+	}
+}

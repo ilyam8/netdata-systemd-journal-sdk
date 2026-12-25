@@ -203,3 +203,24 @@ against it.
 
 Sanitized reports should be written under `.local/`. Do not commit raw plugin
 or SDK JSON generated from real journal data.
+
+## Paging benchmark
+
+Run both release wrappers on the same synthetic journals from the repository root.
+
+```bash
+(cd go && go build -o ../.local/paging-go ./internal/testcmd/netdata_function_wrapper)
+(cd rust && cargo build --release --locked -p netdata_function_wrapper)
+python3 -B tests/netdata_function/benchmark_paging.py   --peer Go=.local/paging-go   --peer Rust=rust/target/release/netdata_function_wrapper
+```
+
+The benchmark writes plain entries, a single delayed final entry, and
+entries in reverse source-time order. Each peer requests 64 rows in both
+directions. The default is 8,192 entries and seven timed runs after one
+warmup. Set `--entries` and `--runs` to change those counts. Add named
+`--peer` arguments for other revisions.
+
+Each JSON line reports the median wall time including startup, Explorer's
+row examination count and whether the ordered timestamps and messages
+match the reference sort. The count excludes skipped ENTRY headers. Any
+incorrect page makes the benchmark exit nonzero after reporting all cases.

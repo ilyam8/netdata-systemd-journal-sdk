@@ -885,31 +885,28 @@ func (w *netdataPageWindow) observe(realtimeUsec uint64) {
 		w.addRetainedBound(realtimeUsec)
 		return
 	}
-	shifted := false
-	switch w.Direction {
-	case DirectionBackward:
-		oldest := w.Retained.Peek()
-		if realtimeUsec < oldest {
-			w.SkipsAfter++
-			return
-		}
-		heap.Pop(&w.Retained)
-		heap.Push(&w.Retained, realtimeUsec)
-		shifted = realtimeUsec > oldest
-	case DirectionForward:
-		newest := w.Retained.Peek()
-		if realtimeUsec > newest {
-			w.SkipsBefore++
-			return
-		}
-		heap.Pop(&w.Retained)
-		heap.Push(&w.Retained, realtimeUsec)
-		shifted = realtimeUsec < newest
+	boundary := w.Retained.Peek()
+	if realtimeUsec == boundary {
+		return
 	}
-	w.refreshRetainedBounds()
-	if shifted {
-		w.Shifts++
+	if w.Direction == DirectionBackward && realtimeUsec < boundary {
+		w.SkipsAfter++
+		return
 	}
+	if w.Direction == DirectionForward && realtimeUsec > boundary {
+		w.SkipsBefore++
+		return
+	}
+	w.Retained.Values[0] = realtimeUsec
+	heap.Fix(&w.Retained, 0)
+	// Only the boundary can move inward. The other end can only extend.
+	if w.Direction == DirectionBackward {
+		*w.OldestRetainedUsec = w.Retained.Peek()
+	} else {
+		*w.NewestRetainedUsec = w.Retained.Peek()
+	}
+	w.addRetainedBound(realtimeUsec)
+	w.Shifts++
 }
 
 func (w *netdataPageWindow) addRetainedBound(realtimeUsec uint64) {
@@ -921,26 +918,6 @@ func (w *netdataPageWindow) addRetainedBound(realtimeUsec uint64) {
 		value := realtimeUsec
 		w.NewestRetainedUsec = &value
 	}
-}
-
-func (w *netdataPageWindow) refreshRetainedBounds() {
-	if w.Retained.Len() == 0 {
-		w.OldestRetainedUsec = nil
-		w.NewestRetainedUsec = nil
-		return
-	}
-	oldest := w.Retained.Values[0]
-	newest := w.Retained.Values[0]
-	for _, value := range w.Retained.Values[1:] {
-		if value < oldest {
-			oldest = value
-		}
-		if value > newest {
-			newest = value
-		}
-	}
-	w.OldestRetainedUsec = &oldest
-	w.NewestRetainedUsec = &newest
 }
 
 func (w *netdataPageWindow) entryWithinAnchor(realtimeUsec uint64) bool {
@@ -1061,6 +1038,13 @@ func (f NetdataJournalFunction) exploreSelectedFile(
 	f.addExplorerColumnFields(file.Path, request, reader, combined)
 	fileQuery := request.fileQuery(progress.TotalFiles, reader.Header(), file.Order)
 	control := configureNetdataExplorerControl(request, file.Order, deadline, options, progress, pageWindow, samplingState, combined)
+	// Recheck the open file in case it grew or rotated since selection.
+	if !request.observedTimePaging && reader.mayHaveSourceRealtime() {
+		if fileQuery.StopWhenRowsFull && request.Direction == DirectionForward {
+			fileQuery.AfterRealtimeUsec = tailAfterRealtimeBound(fileQuery.AfterRealtimeUsec, fileQuery.Anchor)
+		}
+		reader.selectBySourceTime(&fileQuery, control)
+	}
 	result, err := reader.exploreCursorRows(fileQuery, f.Config.ExplorerStrategy, control)
 	stopReason := control.StopReason()
 	closeErr := reader.Close()
@@ -1109,7 +1093,7 @@ func (f NetdataJournalFunction) addExplorerColumnFields(path string, request net
 func configureNetdataExplorerControl(request netdataRequest, order netdataJournalFileOrderInfo, deadline *time.Time, options NetdataFunctionRunOptions, progress netdataProgressContext, pageWindow *netdataPageWindow, samplingState *explorerSamplingState, combined *netdataCombinedResult) *ExplorerControl {
 	control := NewExplorerControl()
 	if request.observedTimePaging {
-		control.observedWindow = &explorerObservedWindow{request.AfterRealtimeUsec, request.BeforeRealtimeUsec}
+		control.effectiveWindow = &explorerEffectiveWindow{request.AfterRealtimeUsec, request.BeforeRealtimeUsec}
 	}
 	control.SetDeadline(deadline)
 	control.SetCancellationCallback(options.CancellationCallback)
@@ -1125,7 +1109,7 @@ func configureNetdataExplorerControl(request netdataRequest, order netdataJourna
 	control.SetMatchedRowCallback(func(realtimeUsec, rowsMatched uint64) bool {
 		pageWindow.observe(realtimeUsec)
 		// Exact delta aggregates include matches beyond the retained rows.
-		return !request.observedTimePaging && request.DataOnly && request.Delta &&
+		return control.effectiveWindow == nil && request.DataOnly && request.Delta &&
 			rowsMatched%netdataDataOnlyCheckEveryRows == 0 &&
 			pageWindow.canStopDeltaFile(realtimeUsec, realtimeDelta)
 	})
@@ -2425,7 +2409,7 @@ func fileCannotAffectDataPage(combined *netdataCombinedResult, request netdataRe
 	if request.Direction == DirectionBackward {
 		return order.MsgLastRealtimeUsec < saturatingSub(last, order.JournalVsRealtimeDeltaUsec)
 	}
-	return order.MsgFirstRealtimeUsec > saturatingAdd(last, order.JournalVsRealtimeDeltaUsec)
+	return (request.observedTimePaging || !order.mayHaveSourceRealtime) && order.MsgFirstRealtimeUsec > saturatingAdd(last, order.JournalVsRealtimeDeltaUsec)
 }
 
 func journalFileOrderMayOverlapRequest(info netdataJournalFileOrderInfo, request netdataRequest) bool {
@@ -2437,13 +2421,14 @@ func journalFileOrderMayOverlapRequest(info netdataJournalFileOrderInfo, request
 	if request.AfterRealtimeUsec != nil && last < *request.AfterRealtimeUsec {
 		return false
 	}
-	if !request.observedTimePaging && request.BeforeRealtimeUsec != nil && first > *request.BeforeRealtimeUsec {
+	if !request.observedTimePaging && !info.mayHaveSourceRealtime && request.BeforeRealtimeUsec != nil && first > *request.BeforeRealtimeUsec {
 		return false
 	}
 	return true
 }
 
 type netdataJournalFileOrderInfo struct {
+	mayHaveSourceRealtime      bool
 	MsgFirstRealtimeUsec       uint64
 	MsgLastRealtimeUsec        uint64
 	FileLastModifiedUsec       uint64
@@ -2460,6 +2445,7 @@ func journalFileOrderInfo(path string, readerOptions ReaderOptions, metadata *Ne
 		realtimeDelta = normalizeJournalVsRealtimeDeltaUsec(*metadata.JournalVsRealtimeDeltaUsec)
 	}
 	info := netdataJournalFileOrderInfo{
+		mayHaveSourceRealtime:      true,
 		MsgFirstRealtimeUsec:       0,
 		MsgLastRealtimeUsec:        fileLastModified,
 		FileLastModifiedUsec:       fileLastModified,
@@ -2471,6 +2457,7 @@ func journalFileOrderInfo(path string, readerOptions ReaderOptions, metadata *Ne
 	}
 	defer reader.Close()
 	header := reader.Header()
+	info.mayHaveSourceRealtime = reader.mayHaveSourceRealtime()
 	info.MsgFirstRealtimeUsec = header.headEntryRealtime
 	if header.tailEntryRealtime != 0 {
 		info.MsgLastRealtimeUsec = header.tailEntryRealtime

@@ -2,6 +2,7 @@ package journal
 
 import (
 	"bytes"
+	"container/heap"
 	"errors"
 	"fmt"
 	"math/bits"
@@ -228,7 +229,7 @@ type ExplorerRow struct {
 	Payloads     [][]byte
 }
 
-// Only Netdata defers expansion. Keep offsets in scan order until the rows
+// Only Netdata defers expansion. Keep offsets paired with rows until they
 // are merged, without changing the public ExplorerRow or ExplorerResult.
 type explorerCursorRows struct {
 	ExplorerResult
@@ -276,28 +277,29 @@ type ExplorerProgress struct {
 	Elapsed time.Duration
 }
 
-type explorerObservedWindow struct{ after, before *uint64 }
+type explorerEffectiveWindow struct{ after, before *uint64 }
 
 func (c *ExplorerControl) pageTime(effective, commit uint64) uint64 {
-	if c != nil && c.observedWindow != nil {
+	if c != nil && c.effectiveWindow != nil && c.sourcePage == nil {
 		return commit
 	}
 	return effective
 }
 
 type ExplorerControl struct {
-	observedWindow *explorerObservedWindow
-	deadline       *time.Time
-	cancellation   func() bool
-	progress       func(ExplorerProgress)
-	candidateRow   func(uint64) bool
-	matchedRow     func(uint64, uint64) bool
-	sampling       *explorerSamplingState
-	progressEvery  time.Duration
-	started        time.Time
-	lastProgress   time.Time
-	nextCheckRows  uint64
-	stopReason     ExplorerStopReason
+	effectiveWindow *explorerEffectiveWindow
+	sourcePage      *sourceTimePage
+	deadline        *time.Time
+	cancellation    func() bool
+	progress        func(ExplorerProgress)
+	candidateRow    func(uint64) bool
+	matchedRow      func(uint64, uint64) bool
+	sampling        *explorerSamplingState
+	progressEvery   time.Duration
+	started         time.Time
+	lastProgress    time.Time
+	nextCheckRows   uint64
+	stopReason      ExplorerStopReason
 }
 
 func NewExplorerControl() *ExplorerControl {
@@ -737,11 +739,30 @@ func (r *Reader) ExploreWithStrategyAndControl(query ExplorerQuery, strategy Exp
 	return r.explore(query, strategy, control, nil)
 }
 
+// Only a successful negative FIELD lookup rules out delayed entries.
+func (r *Reader) mayHaveSourceRealtime() bool {
+	if r.header.fieldHashTableOffset == 0 || r.header.fieldHashTableSize < hashItemSize {
+		return true
+	}
+	_, found, err := r.findFieldHeadDataOffset(sourceRealtimeField)
+	return err != nil || found
+}
+
 func (r *Reader) exploreCursorRows(query ExplorerQuery, strategy ExplorerStrategy, control *ExplorerControl) (explorerCursorRows, error) {
 	var offsets []uint64
 	result, err := r.explore(query, strategy, control, &offsets)
 	if err != nil {
 		return explorerCursorRows{}, err
+	}
+	if control != nil && control.sourcePage != nil {
+		selected := control.sourcePage.rows
+		result.Rows = make([]ExplorerRow, len(selected))
+		offsets = make([]uint64, len(selected))
+		for i, row := range selected {
+			result.Rows[i] = ExplorerRow{RealtimeUsec: row.timestamp, Cursor: formatCursorFromDirectoryKey(row.key)}
+			offsets[i] = row.offset
+		}
+		result.Stats.RowsReturned = uint64(len(selected))
 	}
 	return explorerCursorRows{ExplorerResult: result, fileID: r.header.fileID, entryOffsets: offsets}, nil
 }
@@ -1856,7 +1877,7 @@ func (r *Reader) scanExplorerMain(query ExplorerQuery, candidates explorerCandid
 			acc.applyValue(valueIndex, &effective, &result.Stats)
 		}
 		acc.finishHistogramRow(rowID, effective, &result.Stats)
-		if err := r.pushExplorerRowIfWanted(query, result, rowOffsets, pageTime); err != nil {
+		if err := r.pushExplorerRowIfWanted(query, result, rowOffsets, pageTime, control); err != nil {
 			return err
 		}
 		if shouldStopWhenRowsFull(query, result.Rows, pageTime, result.Stats.RowsMatched) {
@@ -1903,7 +1924,7 @@ func (r *Reader) scanExplorerCombined(query ExplorerQuery, candidates explorerCa
 		recordLastRealtime(&result.Stats, frame.commitRealtime)
 		pageTime := control.pageTime(effective, frame.commitRealtime)
 		stopAfterMatched := finishCombinedExplorerRow(query, mode, acc, result, rowID, effective, pageTime, deferred, control)
-		if err := r.pushExplorerRowIfWanted(query, result, rowOffsets, pageTime); err != nil {
+		if err := r.pushExplorerRowIfWanted(query, result, rowOffsets, pageTime, control); err != nil {
 			return err
 		}
 		if stopAfterMatched || shouldStopWhenRowsFull(query, result.Rows, pageTime, result.Stats.RowsMatched) {
@@ -2017,7 +2038,7 @@ func (r *Reader) nextExplorerRowFrame(query ExplorerQuery, candidates *explorerC
 		if err != nil || stop {
 			return explorerRowFrame{}, false, stop, err
 		}
-		if !keep {
+		if !keep || (control != nil && control.sourcePage != nil && control.sourcePage.canSkip(&query, frame.commitRealtime, offset)) {
 			continue
 		}
 		return frame, true, false, nil
@@ -2267,15 +2288,130 @@ func handleRowValueClass(valueIndex int, acc *explorerAccumulator, rowID uint64,
 func acceptedEffectiveRealtime(query ExplorerQuery, scan rowScan, commitRealtime uint64, stats *ExplorerStats, control *ExplorerControl) (uint64, bool) {
 	effective := effectiveRealtimeFromScan(scan.timestamp, commitRealtime)
 	recordSourceRealtimeDelta(stats, scan.timestamp, commitRealtime)
-	if control != nil && control.observedWindow != nil {
-		query.AfterRealtimeUsec = control.observedWindow.after
-		query.BeforeRealtimeUsec = control.observedWindow.before
+	if control != nil && control.effectiveWindow != nil {
+		query.AfterRealtimeUsec = control.effectiveWindow.after
+		query.BeforeRealtimeUsec = control.effectiveWindow.before
 	}
 	return effective, timestampInRange(query, effective) && !rowRejectedByFTS(query, scan)
 }
 
-func (r *Reader) pushExplorerRowIfWanted(query ExplorerQuery, result *ExplorerResult, rowOffsets *[]uint64, effectiveRealtime uint64) error {
-	if !rowWithinAnchor(query, effectiveRealtime) || len(result.Rows) >= query.Limit {
+// For sparse source times, remember just the ENTRY postings. A large or
+// unreadable index falls back to checking each candidate in the scan.
+func (r *Reader) sparseSourceEntries(budget uint64) map[uint64]struct{} {
+	offset, found, err := r.findFieldHeadDataOffset(sourceRealtimeField)
+	if err != nil || !found || offset == 0 || r.recovery.Incomplete() {
+		return nil
+	}
+	entries := make(map[uint64]struct{})
+	var chain chainGuard
+	for offset != 0 {
+		header, err := r.readDataHeaderAt(offset)
+		if err != nil || !chain.advance(offset, header.nextFieldOffset, true) || header.nEntries == 0 || header.nEntries > budget {
+			return nil
+		}
+		budget -= header.nEntries
+		if err := r.visitDataEntryOffsets(header, func(entry uint64) error {
+			entries[entry] = struct{}{}
+			return nil
+		}); err != nil {
+			return nil
+		}
+		offset = header.nextFieldOffset
+	}
+	return entries
+}
+
+func (r *Reader) selectBySourceTime(query *ExplorerQuery, control *ExplorerControl) {
+	// Source time cannot exceed commit time. Only the lower bound is
+	// safe for seeking. Check the upper bound after reading the field.
+	control.effectiveWindow = &explorerEffectiveWindow{query.AfterRealtimeUsec, query.BeforeRealtimeUsec}
+	page := &sourceTimePage{rowsOnly: query.StopWhenRowsFull}
+	if page.rowsOnly && query.Direction == DirectionForward {
+		page.sourceEntries = r.sparseSourceEntries(query.StopWhenRowsFullEvery)
+	}
+	control.sourcePage = page
+	query.BeforeRealtimeUsec = nil
+	query.RealtimeSlackUsec = 0
+	query.StopWhenRowsFull = false
+	query.Sampling = nil
+	control.setSamplingState(nil)
+}
+
+func (p *sourceTimePage) canSkip(query *ExplorerQuery, commit, offset uint64) bool {
+	if !p.rowsOnly || query.Limit <= 0 || len(p.best) < query.Limit {
+		return false
+	}
+	// An earlier source time can only move an entry toward a forward page.
+	if query.Direction == DirectionBackward {
+		return commit < ^p.best[0].rank
+	}
+	if p.sourceEntries == nil || commit <= p.best[0].rank {
+		return false
+	}
+	_, hasSource := p.sourceEntries[offset]
+	return !hasSource
+}
+
+// A file can contain arbitrarily delayed entries. Keep the best limit rows
+// in numbered slots. Extra ties follow those slots until the boundary moves.
+// The final merge orders equal times by file and cursor.
+type sourceTimePage struct {
+	rowsOnly      bool
+	sourceEntries map[uint64]struct{}
+	best          []sourceTimeSlot
+	rows          []sourceTimeRow
+}
+
+// Capture cursor identity while positioned on the ENTRY. Only format the
+// cursors that survive the scan, even if every new row improves the page.
+type sourceTimeRow struct {
+	timestamp, offset uint64
+	key               directoryEntryKey
+}
+
+type sourceTimeSlot struct {
+	rank  uint64
+	index int
+}
+
+func (p sourceTimePage) Len() int           { return len(p.best) }
+func (p sourceTimePage) Less(i, j int) bool { return p.best[i].rank > p.best[j].rank }
+func (p sourceTimePage) Swap(i, j int)      { p.best[i], p.best[j] = p.best[j], p.best[i] }
+func (p *sourceTimePage) Push(v any)        { p.best = append(p.best, v.(sourceTimeSlot)) }
+func (p *sourceTimePage) Pop() any {
+	last := len(p.best) - 1
+	v := p.best[last]
+	p.best = p.best[:last]
+	return v
+}
+
+// reserve returns where to put the new row and whether to trim old ties.
+func (p *sourceTimePage) reserve(query *ExplorerQuery, timestamp uint64, count int) (slot int, trim, keep bool) {
+	rank := timestamp
+	if query.Direction == DirectionBackward {
+		rank = ^rank
+	}
+	if len(p.best) < query.Limit {
+		heap.Push(p, sourceTimeSlot{rank, count})
+		return count, false, true
+	}
+	worst := p.best[0]
+	if rank >= worst.rank {
+		return count, false, rank == worst.rank
+	}
+	p.best[0].rank = rank
+	heap.Fix(p, 0)
+	return worst.index, p.best[0].rank != worst.rank, true
+}
+
+func (r *Reader) pushExplorerRowIfWanted(query ExplorerQuery, result *ExplorerResult, rowOffsets *[]uint64, effectiveRealtime uint64, control *ExplorerControl) error {
+	if query.Limit <= 0 || !rowWithinAnchor(query, effectiveRealtime) {
+		return nil
+	}
+	if control != nil && control.sourcePage != nil {
+		return control.sourcePage.offer(r, &query, effectiveRealtime)
+	}
+	if len(result.Rows) >= query.Limit {
 		return nil
 	}
 	row, err := r.currentExplorerRow(effectiveRealtime, &result.Stats, rowOffsets)
@@ -2283,6 +2419,33 @@ func (r *Reader) pushExplorerRowIfWanted(query ExplorerQuery, result *ExplorerRe
 		return err
 	}
 	result.Rows = append(result.Rows, row)
+	return nil
+}
+
+func (p *sourceTimePage) offer(r *Reader, query *ExplorerQuery, timestamp uint64) error {
+	slot, trim, keep := p.reserve(query, timestamp, len(p.rows))
+	if !keep {
+		return nil
+	}
+	offset, err := r.currentEntryOffset()
+	if err != nil {
+		return err
+	}
+	key, err := r.entryKeyAt(offset)
+	if err != nil {
+		return err
+	}
+	row := sourceTimeRow{timestamp, offset, key}
+	if slot == len(p.rows) {
+		p.rows = append(p.rows, row)
+	} else {
+		if trim {
+			p.rows = p.rows[:query.Limit]
+		} else {
+			p.rows = append(p.rows, p.rows[slot])
+		}
+		p.rows[slot] = row
+	}
 	return nil
 }
 

@@ -1365,7 +1365,7 @@ func collectNetdataPages(t *testing.T, dir, direction string, pageSize int) netd
 	var anchor *uint64
 	for page := 0; page < 100; page++ {
 		request := map[string]any{
-			"after":     float64(1_700_000_000),
+			"after":     float64(1_600_000_000),
 			"before":    float64(1_800_000_000),
 			"last":      float64(pageSize),
 			"direction": direction,
