@@ -11,7 +11,6 @@ None.
 
 ## Pending
 
-- SOW-0192 - Rust Query Rows With One Open Per File: open; from SOW-0191.
 - SOW-0190 - v0.12.0 Publication: open; activates after the SOW-0189 PR merges.
 - SOW-0160 - Go XZ Reader Dictionary Allocation: open, not activated. Analysis
   done; the cost is the Go writer's 8 MiB declared XZ dictionary. No redesign
@@ -29,8 +28,11 @@ None.
 
 ## Done
 
+- `SOW-0192-20261225-rust-one-open-per-file.md` - completed.
+  Rust expands a page with one open per file and retains unavailable rows.
+
 - `SOW-0191-20261225-one-open-per-file.md` - completed. A Go query opens each
-  file of a page once. Rust follows in SOW-0192.
+  file of a page once. SOW-0192 completed the Rust follow-up.
 - `SOW-0189-20261224-v0-12-0-release.md` - completed in the release PR. Prepared
   paired `0.12.0` versions, install guidance and upgrade notes.
 - `SOW-0188-20261223-reserve-disk-space.md` - completed. A full disk is an

@@ -57,8 +57,7 @@ order; the user may reorder it.
     differs (completed 2026-11-06, options A and 2B).
 26. SOW-0175 - Split the journalctl rewrites by responsibility (tracked by user
     decision 2026-11-07; after SOW-0097).
-27. SOW-0192 - Rust query rows with one open per file (tracked 2026-12-25 from
-    SOW-0191; Rust follows Go by user decision).
+27. SOW-0192 - Rust query rows with one open per file (completed 2026-12-25).
 
 ## Current
 
@@ -79,8 +78,6 @@ None.
 - SOW-0125 - Netdata Filter Operators Gap Analysis: feature analysis; needs
   semantic decisions before implementation.
 - SOW-0162 - Publishable C Reader Crate: new, 2026-10-31.
-- SOW-0192 - Rust Query Rows With One Open Per File: tracked 2026-12-25 from
-  SOW-0191 (decision D1: Go first, Rust later).
 - SOW-0190 - v0.12.0 Publication: open; activates after the SOW-0189
   preparation PR merges. Publishes the crates, pushes the paired tags and
   covers the Netdata update, including netflow `Archived` handling.
@@ -113,9 +110,13 @@ None.
 
 ## Recently Closed Or Completed
 
+- SOW-0192 - Rust Query Rows With One Open Per File, completed 2026-12-25.
+  Rust reads selected entries at recorded offsets, opening each path once
+  during expansion. Unavailable rows retain their positions as in Go.
+
 - SOW-0191 - Read The Rows Of A Page With One Open Per File: completed
   2026-12-25. A Go Netdata query opens each file of the page once and reads its
-  rows at their recorded offsets. Rust follows in SOW-0192 (user decision).
+  rows at their recorded offsets. SOW-0192 completed the Rust follow-up.
 
 - SOW-0189 - v0.12.0 Release Preparation: completed 2026-12-24 in the release
   PR. Versions, install examples and upgrade notes for the SOW-0188 full-disk

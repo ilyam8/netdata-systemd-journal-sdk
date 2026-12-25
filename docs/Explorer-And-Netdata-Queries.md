@@ -95,10 +95,19 @@ candidate-row traversal.
 Filter fields do not need expansion for exact filtering; filters use indexes.
 Returned rows are expanded only after the selected rows are known.
 
-A Netdata query reads the returned rows after it has scanned all files. If a
-rotation, retention or damage takes a selected row away in between, the
-response is `partial` and `_journal_files.errors` names the row's file and
-cursor. Go keeps such a row without fields. Rust leaves it out.
+After selecting a page, both SDKs open each file on that page once to read
+the selected entries at their recorded offsets. This also avoids decompressing
+a whole `.journal.zst` file for every row.
+
+If rotation, retention or damage makes a selected entry unavailable, the row
+keeps its place, timestamp and file path. Its journal fields are empty. The
+response sets `partial` to `true` and lists the file and cursor in
+`_journal_files.errors`.
+
+The file ID and cursor identify the selected entry. A query can still read
+incorrect fields if a damaged entry points to another valid DATA object.
+To check those links, exclude writers and run `VerifyIndex` in Go or
+`verify_index` in Rust. See [[Indexed-Snapshots|Index verification]].
 
 ## Debug Row Traversal Is Not Production
 
