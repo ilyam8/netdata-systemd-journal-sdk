@@ -459,7 +459,9 @@ matches the Netdata UI one-anchor assumption
 - `items.after` / `items.before` semantics continue to indicate whether more
   rows are available; a page that returns more than `last` rows because of
   boundary-group retention must still report the correct remaining count
-  rather than a false "no more rows" signal.
+  rather than a false "no more rows" signal. A replacement that leaves
+  the same boundary retains the displaced tie. When the boundary moves,
+  all the extra ties leave together with the last heap member.
 - The implementation keeps per-file batched retrieval and a global merge.
   It does not switch to row-by-row k-way multi-file traversal. The user
   measured row-by-row k-way multi-file traversal as significantly slower

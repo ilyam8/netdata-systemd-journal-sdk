@@ -59,12 +59,12 @@ order; the user may reorder it.
     decision 2026-11-07; after SOW-0097).
 27. SOW-0192 - Rust query rows with one open per file (completed 2026-12-25).
 28. SOW-0193 - Forward pages over overlapping files (completed 2026-12-25).
-29. SOW-0194 - Delayed source timestamps in Go and Rust (in progress).
+29. SOW-0194 - Delayed source timestamps in Go and Rust (completed 2026-12-25).
 30. SOW-0195 - Netdata scalar anchor boundaries (pending).
 
 ## Current
 
-- SOW-0194 - Reopened for PR 41 paging regressions in Go and Rust.
+None.
 
 ## Pending
 
@@ -114,6 +114,12 @@ order; the user may reorder it.
   Needs a fix-choice decision at activation.
 
 ## Recently Closed Or Completed
+
+- SOW-0194 - Delayed Source Timestamps, completed 2026-12-25.
+  Both SDKs select default Netdata pages by effective time across clock
+  steps, avoid unrelated message decompression and count boundary ties.
+  The systemd replay returns all 1,922 entries in both directions. SOW-0195
+  tracks two independent scalar anchor edge cases.
 
 - SOW-0193 - Forward Pages Over Overlapping Files, completed 2026-12-25.
   Go and Rust check each file separately and preserve tied rows through

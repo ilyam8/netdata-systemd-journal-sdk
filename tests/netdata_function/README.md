@@ -219,7 +219,9 @@ entries in reverse source-time order. It also checks a clock rollback
 inside a file containing a source timestamp. Ordered entries delayed by
 250 microseconds cover both ordinary and Zstandard-compressed messages.
 Each peer requests 64 rows in both directions and an empty window before
-the compressed entries. The default is 8,192 entries and seven timed runs after one
+the compressed entries. A separate forward analysis checks the counters
+when a better candidate displaces a group of three tied entries.
+The default is 8,192 entries and seven timed runs after one
 warmup. Set `--entries` and `--runs` to change those counts. Add named
 `--peer` arguments for other revisions.
 

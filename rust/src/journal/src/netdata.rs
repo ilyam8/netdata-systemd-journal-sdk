@@ -1951,6 +1951,7 @@ struct NetdataPageWindow {
     skips_before: u64,
     skips_after: u64,
     shifts: u64,
+    extra_boundary_rows: u64,
 }
 
 impl NetdataPageWindow {
@@ -1983,6 +1984,7 @@ impl NetdataPageWindow {
                 0
             },
             shifts: 0,
+            extra_boundary_rows: 0,
         }
     }
 
@@ -2023,8 +2025,8 @@ impl NetdataPageWindow {
                     *heap.peek_mut().unwrap() = Reverse(realtime_usec);
                     self.oldest_retained_usec = heap.peek().map(|value| value.0);
                     self.add_retained_bound(realtime_usec);
-                    self.shifts = self.shifts.saturating_add(1);
                 }
+                self.count_boundary_row(self.oldest_retained_usec == Some(oldest));
             }
             (NetdataPageHeap::Forward(heap), Direction::Forward) => {
                 if heap.len() < self.limit {
@@ -2045,10 +2047,20 @@ impl NetdataPageWindow {
                     *heap.peek_mut().unwrap() = realtime_usec;
                     self.newest_retained_usec = heap.peek().copied();
                     self.add_retained_bound(realtime_usec);
-                    self.shifts = self.shifts.saturating_add(1);
                 }
+                self.count_boundary_row(self.newest_retained_usec == Some(newest));
             }
             _ => {}
+        }
+    }
+
+    // A displaced row stays on the page while the boundary remains tied.
+    // Once it moves, the last heap member and every extra tie leave.
+    fn count_boundary_row(&mut self, still_tied: bool) {
+        self.extra_boundary_rows = self.extra_boundary_rows.saturating_add(1);
+        if !still_tied {
+            self.shifts = self.shifts.saturating_add(self.extra_boundary_rows);
+            self.extra_boundary_rows = 0;
         }
     }
 
@@ -5070,6 +5082,14 @@ mod tests {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../fixtures/systemd/test-data/no-rtc/system.journal.zst");
         std::fs::copy(fixture, dir.path().join("system.journal.zst")).unwrap();
+        let response = run_netdata_contract_request(
+            dir.path(),
+            json!({
+                "after": 1_666_569_599, "before": 1_666_584_439, "last": 512, "direction": "backward", "sampling": 0,
+            }),
+        );
+        assert_eq!(response["items"]["returned"], 512);
+        assert_eq!(response["items"]["after"], 1410);
         for direction in [Direction::Forward, Direction::Backward] {
             // Compare a walk at the default page size with one large page.
             let all = collect_netdata_pages(dir.path(), direction, 2000);
@@ -5191,6 +5211,45 @@ mod tests {
                 response_column_strings(&response, "MESSAGE"),
                 ["row-200000000", "row-181000000"]
             );
+        }
+    }
+
+    #[test]
+    fn netdata_delayed_boundary_counts() {
+        for direction in ["forward", "backward"] {
+            for (times, returned, remaining) in
+                [(&[20, 20, 10][..], 3, 0), (&[20, 20, 20, 10, 15], 2, 3)]
+            {
+                let dir = TempDir::new().unwrap();
+                // Mirror both the file order and the ranking for a backward scan.
+                let rows: Vec<_> = times
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &stamp)| {
+                        let source = if direction == "backward" {
+                            50 - times[times.len() - 1 - i]
+                        } else {
+                            stamp
+                        };
+                        (100 + i as u64, source)
+                    })
+                    .collect();
+                write_delayed_journal(&dir.path().join("a.journal"), 5, &rows);
+                for (delta, key) in [(false, "items"), (true, "items_delta")] {
+                    let response = run_netdata_contract_request(
+                        dir.path(),
+                        json!({
+                            "after": 1_700_000_000, "before": 1_700_000_001, "last": 2, "direction": direction,
+                            "data_only": delta, "delta": delta, "sampling": 0,
+                        }),
+                    );
+                    let items = &response[key];
+                    assert_eq!(items["matched"], times.len());
+                    assert_eq!(items["returned"], returned);
+                    assert_eq!(items["before"], 0);
+                    assert_eq!(items["after"], remaining, "{direction} {times:?} {key}");
+                }
+            }
         }
     }
 

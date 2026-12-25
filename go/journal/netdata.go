@@ -834,6 +834,7 @@ type netdataPageWindow struct {
 	SkipsBefore        uint64
 	SkipsAfter         uint64
 	Shifts             uint64
+	ExtraBoundaryRows  uint64
 }
 
 func newNetdataPageWindow(request netdataRequest) *netdataPageWindow {
@@ -887,6 +888,7 @@ func (w *netdataPageWindow) observe(realtimeUsec uint64) {
 	}
 	boundary := w.Retained.Peek()
 	if realtimeUsec == boundary {
+		w.ExtraBoundaryRows++
 		return
 	}
 	if w.Direction == DirectionBackward && realtimeUsec < boundary {
@@ -906,7 +908,14 @@ func (w *netdataPageWindow) observe(realtimeUsec uint64) {
 		*w.NewestRetainedUsec = w.Retained.Peek()
 	}
 	w.addRetainedBound(realtimeUsec)
-	w.Shifts++
+	// A displaced row still belongs to the page while its boundary stays
+	// tied. Once it moves, the last heap member and every extra tie leave.
+	if w.Retained.Peek() == boundary {
+		w.ExtraBoundaryRows++
+	} else {
+		w.Shifts += 1 + w.ExtraBoundaryRows
+		w.ExtraBoundaryRows = 0
+	}
 }
 
 func (w *netdataPageWindow) addRetainedBound(realtimeUsec uint64) {

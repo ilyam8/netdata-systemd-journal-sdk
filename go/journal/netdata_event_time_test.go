@@ -167,6 +167,13 @@ func TestNetdataDelayedSystemdJournal(t *testing.T) {
 	dir := t.TempDir()
 	const file = "system.journal.zst"
 	copyBoundaryFile(t, filepath.Join("..", "..", "fixtures", "systemd", "test-data", "no-rtc", file), filepath.Join(dir, file))
+	response := runNetdataContractRequest(t, dir, map[string]any{
+		"after": 1_666_569_599, "before": 1_666_584_439, "last": 512, "direction": "backward", "sampling": 0,
+	})
+	items := anyMap(t, response["items"])
+	if numericUint64(items["returned"]) != 512 || numericUint64(items["after"]) != 1410 {
+		t.Fatalf("items = %v, want 512 returned and 1410 remaining", items)
+	}
 	for _, direction := range []string{"forward", "backward"} {
 		// A single large page is the reference for a walk at the default page size.
 		all := collectNetdataPages(t, dir, direction, 2000)
@@ -244,6 +251,44 @@ func TestNetdataDelayedRolledBackFileTail(t *testing.T) {
 			"after": after, "before": 1_700_000_195, "last": 2, "direction": "backward", "data_only": true,
 		})
 		assertStringSlice(t, responseColumnStrings(t, response, "MESSAGE"), []string{"row-200000000", "row-181000000"})
+	}
+}
+
+func TestNetdataDelayedBoundaryCounts(t *testing.T) {
+	for _, direction := range []string{"forward", "backward"} {
+		for _, times := range [][]uint64{{20, 20, 10}, {20, 20, 20, 10, 15}} {
+			dir := t.TempDir()
+			rows := make([][2]uint64, len(times))
+			for i, stamp := range times {
+				// Mirror both the file order and the ranking for a backward scan.
+				if direction == "backward" {
+					stamp = 50 - times[len(times)-1-i]
+				}
+				rows[i] = [2]uint64{100 + uint64(i), stamp}
+			}
+			writeDelayedJournal(t, dir, "a.journal", rows)
+			for _, delta := range []bool{false, true} {
+				key := "items"
+				if delta {
+					key = "items_delta"
+				}
+				t.Run(fmt.Sprintf("%s/%v/%s", direction, times, key), func(t *testing.T) {
+					response := runNetdataContractRequest(t, dir, map[string]any{
+						"after": 1_700_000_000, "before": 1_700_000_001, "last": 2, "direction": direction,
+						"data_only": delta, "delta": delta, "sampling": 0,
+					})
+					items := anyMap(t, response[key])
+					returned, remaining := uint64(3), uint64(0)
+					if len(times) == 5 {
+						returned, remaining = 2, 3
+					}
+					if numericUint64(items["matched"]) != uint64(len(times)) || numericUint64(items["returned"]) != returned ||
+						numericUint64(items["before"]) != 0 || numericUint64(items["after"]) != remaining {
+						t.Fatalf("%s = %v, want %d returned and %d remaining", key, items, returned, remaining)
+					}
+				})
+			}
+		}
 	}
 }
 

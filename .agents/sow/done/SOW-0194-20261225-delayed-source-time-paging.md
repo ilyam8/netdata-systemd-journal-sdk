@@ -2,9 +2,9 @@
 
 ## Status
 
-Status: in-progress
+Status: completed
 
-Sub-state: PR 41 review fixes in Go and Rust.
+Sub-state: default Netdata paging and PR 41 review fixes validated in Go and Rust.
 
 ## Requirements
 
@@ -227,7 +227,7 @@ implementation work in the approved scope.
 
 ## Regression Log
 
-None.
+The PR 41 review follow-up is recorded below.
 
 ## Regression - 2026-12-25
 
@@ -266,7 +266,7 @@ Plain files and observed paging keep their previous seek and file rules.
 
 ### Source-time selection cost
 
-A 256-row regression with the message first reproduced needless inflates
+A 256-row regression with the message first reproduced unnecessary decompression
 in Go and Rust. Full and delta now decompress the requested shared service
 once, row-only and empty queries decompress no messages in selection,
 and text search still searches messages. The Rust fixture uses LZ4 because
@@ -283,7 +283,7 @@ cache version changes.
 
 Five measured runs after warmup on macOS arm64, including wrapper startup.
 At 16,384 unique compressed messages, 250 microseconds of lag and 200 rows,
-forward selection went from 16,384 message inflates to zero. Medians were
+forward selection went from 16,384 message decompressions to zero. Medians were
 60.2 to 9.6 ms in Go and 18.5 to 10.7 ms in Rust. On 100,000 ordered rows
 forward went from 43.3 to 28.1 ms and 45.4 to 31.4 ms. Backward was 17.7
 to 18.1 ms and 24.5 to 23.7 ms. The earlier bounded scan on f3a3f6d7
@@ -294,3 +294,61 @@ Focused Go Explorer and Netdata and 67 Rust tests passed. The shared
 benchmark checked ordered identities, both directions, compressed and
 empty windows. No new duplication. Checked fallback and search separately
 in code review. No wire or ordinary Explorer change.
+
+### Boundary counts and final validation
+
+Both SDKs reported a row remaining when all three tied-page matches had
+been returned. Both also reported 1,408 remaining on the systemd fixture
+after returning 512 of 1,922 rows. The new tests failed before the fix.
+One counter now tracks extra rows at the heap boundary. Displacing a row
+while the boundary stays tied retains it. Moving the boundary counts the
+entire outgoing group. This costs constant space and work per replacement
+beyond the existing heap update. Anchor exclusions and sampling stay
+separate. Full and delta cases in both directions pass, and the fixture
+reports 1,410 remaining.
+
+The shared benchmark passed all 14 cases per language with 8,192 entries,
+one warmup and seven measured runs. The new forward tie case checks row
+identities and all four page counters. On a separate set of three journals
+with clock steps, ties and mixed compression, each wrapper matched a
+reference sort on 288 queries with varying windows, directions, sizes,
+filters and analysis modes. All four shared anchor scenarios passed.
+
+All 12 final rollback requests passed through the wrappers. Continuation
+after the 512-row fixture page returned exactly the advertised 1,410 rows.
+A separate comparison verified identical ordered rows across f3a3f6d7,
+ea288b4a and the fixes on ordered inputs. Medians in milliseconds over
+11 runs after warmup, alternating peers, including startup, macOS arm64,
+last 200. Plain, sparse and dense inputs have 100,000 rows. Compressed
+input has 16,384 distinct 700-byte messages with 250 microseconds of lag.
+
+| Case | Go #40 / reviewed / fixed | Rust #40 / reviewed / fixed |
+| --- | --- | --- |
+| Plain forward | 7.96 / 7.75 / 7.97 | 6.00 / 5.96 / 5.92 |
+| Sparse forward | 7.13 / 10.63 / 10.55 | 5.96 / 20.09 / 20.15 |
+| Dense forward | 9.89 / 46.89 / 28.40 | 6.45 / 46.96 / 32.48 |
+| Dense backward | 8.50 / 16.86 / 16.88 | 5.85 / 23.77 / 23.05 |
+| Compressed forward | 8.24 / 60.89 / 9.40 | 6.39 / 18.13 / 10.92 |
+| Compressed backward | 8.20 / 6.89 / 6.57 | 6.14 / 8.06 / 8.74 |
+| Compressed empty window | 3.70 / 58.70 / 6.80 | 4.20 / 15.72 / 8.50 |
+
+The FIELD walk adds work even on backward pages where only 200 entries
+need value checks. The Rust compressed backward median increased by
+0.68 ms against the reviewed version. It avoids 200 message decompressions
+in selection. Sparse and backward scans still visit ENTRY headers since
+neither endpoint bounds nor early stops are reliable on these files.
+
+Go passed the full suite, vet on journal, CGO-disabled delayed cases and
+the race suite for Explorer, Netdata and query reader lifetime. The offline
+Linux arm64 Rust SDK suite passed all 280 tests. Formatting, duplication,
+all 16 wiki pages and 39 documentation examples passed. The first example
+run lacked cached modules. A clean source copy with the same production
+files and the prepared offline caches passed. The SOW audit was clean.
+
+Self-review traced file pruning, all traversal passes, recovery fallback,
+cancellation, field ownership, anchors, heap updates and final expansion.
+No new host access or process launch in either SDK. Evidence uses synthetic
+cases and public fixture counts. The query guide, performance harness,
+paging spec and status ledgers changed. No changes were needed to project
+instructions, skills, CLI help, API signatures or other docs. SOW-0195
+continues to track the two separately scoped scalar cursor edge cases.

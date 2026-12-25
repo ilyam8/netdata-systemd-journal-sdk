@@ -37,6 +37,11 @@ def fixture(directory: Path, case: str, count: int) -> list[tuple[int, str]]:
             effective = START * 1_000_000 + STEP + 1
         elif case in ("ordered", "compressed"):
             effective -= 250
+        elif case == "ties" and LIMIT < i <= LIMIT + 3:
+            # Two extra boundary rows followed by one better candidate.
+            effective = START * 1_000_000 + LIMIT * STEP
+            if i == LIMIT + 3:
+                effective -= STEP // 2
         elif case == "dense":
             # Reverse source order and force repeated changes to the first page.
             effective = START * 1_000_000 + count - i + 1
@@ -68,10 +73,12 @@ def main() -> int:
         parser.error("peer names must be distinct")
     failed = False
     with tempfile.TemporaryDirectory() as work:
-        for case in ("plain", "sparse", "dense", "rollback", "ordered", "compressed"):
+        for case in ("plain", "sparse", "dense", "rollback", "ordered", "compressed", "ties"):
             directory = Path(work) / case
             ordered = fixture(directory, case, args.entries)
             pages = [("forward", False), ("backward", False)]
+            if case == "ties":
+                pages = [("forward", False)]
             if case == "compressed":
                 pages.append(("forward", True))
             for direction, empty in pages:
@@ -83,7 +90,7 @@ def main() -> int:
                 expected = matches[:LIMIT] if direction == "forward" else matches[-LIMIT:]
                 payload = json.dumps(dict(
                     after=after, before=before,
-                    direction=direction, data_only=True, last=LIMIT,
+                    direction=direction, data_only=case != "ties", last=LIMIT, sampling=0,
                 )).encode()
                 times = {name: [] for name, _ in args.peer}
                 correct = {name: True for name, _ in args.peer}
@@ -97,6 +104,14 @@ def main() -> int:
                             raise RuntimeError(f"{name} failed on {case} {direction}")
                         rows = [(r["timestamp"], r["message"]) for r in response_rows(doc)]
                         correct[name] &= rows == expected[::-1]
+                        if case == "ties":
+                            items = doc["items"]
+                            correct[name] &= (
+                                items["matched"] == len(matches)
+                                and items["returned"] == LIMIT
+                                and items["before"] == len(matches) - LIMIT - 3
+                                and items["after"] == 3
+                            )
                         stats[name] = doc["_stats"]["sdk_explorer"]
                         if run:
                             times[name].append(result["wall_seconds"] * 1000)
