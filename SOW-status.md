@@ -1,6 +1,6 @@
 # SOW Status
 
-Last updated: 2026-12-24
+Last updated: 2026-12-25
 
 This root file is a short convenience index. The canonical detailed SOW ledger
 is `.agents/sow/SOW-status.md`; if summaries differ, the canonical ledger wins.
@@ -28,6 +28,12 @@ None.
 
 ## Done
 
+- `SOW-0192-20261225-rust-one-open-per-file.md` - completed.
+  Rust expands a page with one open per file and retains unavailable rows.
+
+- `SOW-0191-20261225-one-open-per-file.md` - completed. Go opens each file
+  once during page expansion and preserves the three-field `ExplorerRow`.
+  SOW-0192 covers Rust.
 - `SOW-0189-20261224-v0-12-0-release.md` - completed in the release PR. Prepared
   paired `0.12.0` versions, install guidance and upgrade notes.
 - `SOW-0188-20261223-reserve-disk-space.md` - completed. A full disk is an
