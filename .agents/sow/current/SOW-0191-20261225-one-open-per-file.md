@@ -1,0 +1,291 @@
+# SOW-0191 - Read The Rows Of A Page With One Open Per File
+
+## Status
+
+Status: in-progress
+
+Sub-state: the Go part is implemented and validated. The Rust part waits for the user's decision D1.
+
+## Requirements
+
+### Purpose
+
+A page of a log Function must cost what its rows cost, not what the size of the
+files costs.
+
+### User Request
+
+The user approved a performance fix for Netdata's history Functions, one part of
+which is in this SDK: a page of 200 rows opens the journal file again for each
+row. The request asks for a proper design of the reader's ownership, for
+rotation and deletion during the read (on Windows too), damaged files and memory
+faults, for a comparison of whole answers before and after, and for a report on
+the Rust crate, which must not change without the user's choice.
+
+### Assistant Understanding
+
+Facts:
+
+- `expandRowPayloads` in `go/journal/netdata.go` opened the row's file for each
+  row, searched the row's cursor and read the entry. Each open loads the whole
+  entry array (SOW-0167). On a file of 107 MB this takes about 25 ms, so a page
+  of 200 rows took about 5 s.
+- `SeekCursor` searches by time and stops at the first entry at or after the
+  cursor. Go did not compare the cursor of the entry that it found. A row could
+  show the fields of another entry in three cases: a new file at the path after
+  a rotation, a damaged file, and an intact file whose clock was set back, where
+  a search by time is not reliable. Journald writes such files.
+- Rust opens the file for each row too, but its open reads only the header. It
+  compares the cursor and leaves the row out when it differs.
+
+Inferences:
+
+- None that carry the design.
+
+Unknowns:
+
+- None that block the Go part.
+
+### Acceptance Criteria
+
+- A page opens each of its files once, one at a time, and closes it on every
+  path. Verified by unit tests, including a memory fault.
+- Whole answers stay equal for intact files. Verified by a randomized comparison
+  of the old and the new code.
+- A row never shows the fields of another entry. Verified by unit tests with a
+  rotation, a deletion and a clock that was set back.
+
+## Analysis
+
+Sources checked:
+
+- `go/journal/{netdata,explorer,reader,reader_entry,reader_cursor_direction}.go`
+- `rust/src/journal/src/{netdata,lib,explorer}.rs`
+
+Current state:
+
+- `currentExplorerRow` is the only place that builds an `ExplorerRow`, and it
+  stands on the entry, so the entry offset is known there.
+- `readEntryAt` reads an entry at an offset without the entry array, checks the
+  object type and the bounds, and returns copies of the payloads.
+
+Risks:
+
+- An offset is valid only in the file that was scanned. The cursor check covers
+  a file that was replaced: it holds the sequence ID, sequence number, boot,
+  times and hash of the entry.
+
+## Pre-Implementation Gate
+
+Status: ready
+
+Problem / root-cause model:
+
+- One open for each row, an open whose cost grows with the file, and a search by
+  time where the position was known already.
+
+Evidence reviewed:
+
+- Measurements of a 2 GB history in Netdata, the code above, SOW-0167 and
+  SOW-0188.
+
+Affected contracts and surfaces:
+
+- Netdata Function responses of the Go SDK. No exported API changes;
+  `ExplorerRow` gains an unexported field.
+
+Existing patterns to reuse:
+
+- `openFileWithOptions(..., loadEntries=false)`, which header and index
+  operations use already; `readEntryAt`.
+
+Risk and blast radius:
+
+- Every Go log Function that uses the library.
+
+Sensitive data handling plan:
+
+- Synthetic journals only.
+
+Implementation plan:
+
+1. Record the entry offset in the row; group the page's rows by file; read each
+   file with one reader.
+2. Compare the cursor of the entry with the cursor of the row.
+
+Validation plan:
+
+- Unit tests, mutations of the change, the randomized comparison, the race
+  detector, vet for Linux and Windows, a measurement in Netdata.
+
+Artifact impact plan:
+
+- AGENTS.md: unaffected.
+- Runtime project skills: unaffected.
+- Specs: `product-scope.md`, reader contract.
+- End-user/operator docs: `docs/Explorer-And-Netdata-Queries.md`.
+- End-user/operator skills: unaffected.
+- SOW lifecycle: closes after decision D1.
+- SOW-status.md: updated.
+
+Open-source reference evidence:
+
+- None needed; the change concerns this SDK's own response layer.
+
+Open decisions:
+
+- D1 below. It does not block the Go part.
+
+## Implications And Decisions
+
+D1. What to do with the Rust reader, which has the same loop. Measured with the
+release build on three files of 109 MB, on a Linux server:
+
+- An uncompressed file costs about 0.8 ms for each row: 0.38 s for 1 row and
+  0.54 s for 200 rows.
+- A `.journal.zst` file is decompressed again for each row: about 0.45 s a row
+  for one file, so 20.6 s for 40 rows.
+- In an intact file whose clock was set back, rows are left out with
+  `no entry at current position`: 3 of 7 rows in the test file.
+
+Options:
+
+- A. Port the Go design to Rust in this SOW, before the next release. Both
+  languages then have the same cost and results. More work and another review
+  of a public crate.
+- B. Release the Go part first and track Rust in a SOW of its own. Netdata's Go
+  Functions get the fix earlier. Needs the user's approval of a staged delivery,
+  as `AGENTS.md` demands.
+
+Recommendation: B. The cost of an ordinary Rust page is small, and Go carries the
+reported problem. The missing rows and the compressed files deserve the Rust work
+soon after.
+
+Selection: pending.
+
+## Plan
+
+1. Go: rows with offsets, one reader for each file.
+2. Rust: after decision D1.
+
+## Implementation And Review Plan
+
+Implementation:
+
+- One change in `go/journal`, with its tests.
+
+Reviewers:
+
+- Self-review after local validation; tests are the gate.
+
+Failure handling:
+
+- Recorded in the execution log.
+
+## Execution Log
+
+### 2026-12-25
+
+- First version: one reader for each file, `SeekCursor` and a cursor check. The
+  randomized comparison with clocks that were set back showed that a search by
+  time loses rows that exist. The second version searched by sequence number and
+  still needed the entry array. The final version reads the entry at the offset
+  that the scan recorded. It needs neither a search nor the entry array.
+- Errors are collected by row and reported in the order of the rows, in the old
+  text format.
+- The reader belongs to `expandFileRows`, which closes it in a `defer`, so a
+  memory fault that the caller recovers leaves no file or mapping open. On
+  Windows an open file blocks its deletion; the page now holds one file at a
+  time, and for a shorter time.
+
+## Validation
+
+Acceptance criteria evidence:
+
+- `TestNetdataRowsOfAFileShareOneReader`: the rows of two files alternate, each
+  file is opened once, the former reader is closed first, no entry array.
+- `TestNetdataRowsOfAChangedFileAreReported`: rotation and deletion between the
+  scan and the read.
+- `TestNetdataRowsAfterTheClockWasSetBack`: fails on `v0.12.0`.
+- `TestQueryClosesRowReaderOnMemoryFault`: a file truncated under the reader.
+- Five mutations fail the tests: an open for each row, no cursor check, no
+  close, a search by time, and an open that loads the entry array.
+
+Tests or equivalent validation:
+
+- `go test ./...`: passed. `go test -race` for the queries of `go/journal`:
+  passed.
+- `go vet` for Linux: passed. For Windows it reports one finding in
+  `reader_access_mmap_windows.go`, which this change does not touch; the tests
+  build for Windows.
+- `tests/duplication/check_duplication.py`: no new duplication.
+- Randomized comparison of the old and the new code, whole answers with rows,
+  order, facets, histogram, paging in both directions, `data_only`, `delta`,
+  `tail`, filters, text search and observed-time paging, on 1 to 4 interleaved
+  files, compact and regular, with and without compression:
+  - 888 directories, 562 of them damaged at random: 10,523 answers equal. In 133
+    answers the old code showed or lost rows of damaged files: 113 with the
+    fields of another entry and 20 with rows that it could not read. The new
+    answers had no row errors.
+  - 162 directories of intact files whose clock was set back: 951 answers, of
+    which the old code showed 8,530 rows with the fields of another entry. The
+    new answers had them right.
+
+Real-use evidence:
+
+- Netdata's packages that use the library pass with the race detector: event
+  journals, SQL Server, PostgreSQL, SNMP traps, eBPF DNS, RUM and synthetic
+  history. The measurement on a 2 GB history is part of the Netdata change.
+
+Reviewer findings:
+
+- Self-review: none open.
+
+Same-failure scan:
+
+- Rust has the same loop; see D1. No other Go code reads rows by reopening a
+  file.
+
+Sensitive data gate:
+
+- Synthetic data only; no hosts, users or paths of workstations.
+
+Artifact maintenance gate:
+
+- AGENTS.md: no update needed; no workflow or boundary changed.
+- Runtime project skills: no update needed; the recipes stay valid.
+- Specs: `.agents/sow/specs/product-scope.md`.
+- End-user/operator docs: `docs/Explorer-And-Netdata-Queries.md`.
+- End-user/operator skills: none affected.
+- SOW lifecycle: stays in `current/` until decision D1.
+- SOW-status.md: both files updated.
+
+Specs update:
+
+- Contract for reading the rows of a page in Go, and the difference of Rust.
+
+Project skills update:
+
+- None needed.
+
+End-user/operator docs update:
+
+- What happens to a selected row that a rotation, retention or damage removed.
+
+End-user/operator skills update:
+
+- None affected.
+
+## Outcome
+
+Pending decision D1.
+
+## Lessons Extracted
+
+- A comparison of old and new code finds more when it also covers valid but
+  unusual files. The clock test changed the design.
+
+## Followup
+
+- SOW-0167 keeps the general cost of a Go open. This change removes it only for
+  the rows of a page.

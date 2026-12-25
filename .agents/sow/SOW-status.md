@@ -1,6 +1,6 @@
 # SOW Status
 
-Last updated: 2026-12-24
+Last updated: 2026-12-25
 
 ## Completed SDK query work
 
@@ -60,7 +60,10 @@ order; the user may reorder it.
 
 ## Current
 
-None.
+- SOW-0191 - Read The Rows Of A Page With One Open Per File: in progress. The Go
+  part is implemented and validated: a Netdata query opens each file of the page
+  once and reads its rows at their recorded offsets. The Rust part waits for the
+  user's decision.
 
 ## Pending
 

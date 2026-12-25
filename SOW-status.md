@@ -1,13 +1,14 @@
 # SOW Status
 
-Last updated: 2026-12-24
+Last updated: 2026-12-25
 
 This root file is a short convenience index. The canonical detailed SOW ledger
 is `.agents/sow/SOW-status.md`; if summaries differ, the canonical ledger wins.
 
 ## Current
 
-None.
+- SOW-0191 - Read The Rows Of A Page With One Open Per File: in progress; the Go
+  part is done, the Rust part waits for a user decision.
 
 ## Pending
 

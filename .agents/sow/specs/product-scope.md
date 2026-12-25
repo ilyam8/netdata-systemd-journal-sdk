@@ -305,6 +305,13 @@ Reader compatibility:
   is not a production reader mode.
 - Go Netdata queries must release file descriptors and mapped windows on
   a recovered memory fault, including during initial FIELD enumeration.
+- Go Netdata queries read the fields of a page's rows after all files were
+  scanned. They open each file of the page once, one file at a time and without
+  its entry array, and read each entry at the offset that the scan recorded. An
+  entry must have the cursor of the row. If the file was replaced, deleted or
+  damaged meanwhile, the row stays on the page without fields, the response is
+  partial, and `_journal_files.errors` names the file and the cursor. Rust still
+  opens the file for each row and leaves such a row out (SOW-0191).
 - Reader SDKs should expose a current-entry payload visitor/enumerator hot path
   so consumers that already operate on `FIELD=value` bytes do not need to
   materialize full entry maps.

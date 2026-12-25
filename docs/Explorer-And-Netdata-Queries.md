@@ -95,6 +95,11 @@ candidate-row traversal.
 Filter fields do not need expansion for exact filtering; filters use indexes.
 Returned rows are expanded only after the selected rows are known.
 
+A Netdata query reads the returned rows after it has scanned all files. If a
+rotation, retention or damage takes a selected row away in between, the
+response is `partial` and `_journal_files.errors` names the row's file and
+cursor. Go keeps such a row without fields. Rust leaves it out.
+
 ## Debug Row Traversal Is Not Production
 
 Do not enable `debug_collect_column_fields_by_row_traversal` in production.
