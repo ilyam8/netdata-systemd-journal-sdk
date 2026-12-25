@@ -4,7 +4,7 @@
 
 Status: completed
 
-Sub-state: fixed and validated in Go and Rust.
+Sub-state: validated overlapping files and tied page boundaries in Go and Rust.
 
 ## Requirements
 
@@ -57,6 +57,8 @@ Risks:
 ## Pre-Implementation Gate
 
 Status: ready
+
+For the duplicate timestamp regression, follow the dated plan below.
 
 Problem / root-cause model:
 
@@ -199,3 +201,59 @@ several chains and rotations: one chain never shows this.
 ## Followup
 
 None in this repository. Netdata gets the fix when it updates its dependency.
+
+## Regression - 2026-12-25
+
+The user requested a separate fix commit on PR #40 for both SDKs, with
+regression tests. At 2516dc61, forward `data_only` paging with `last=2`
+returns six of seven rows from four journals. The base returned all seven.
+The new loop can skip a distant file and merge another overlapping one.
+Every merge adjusts duplicate timestamps for display. In the next merge
+the adjusted row falls outside its original boundary group and the
+exclusive anchor then prevents it from returning on the next page.
+
+The original test used distinct timestamps. The existing tie tests did
+not exercise a subsequent merge after adjusting a same-file duplicate.
+
+Plan and risk
+
+- Reproduce the loss through real queries in both SDKs. Include forward
+  and backward pages and check the existing display adjustment.
+- Keep the original timestamps for sorting, retaining the entire boundary
+  group and deciding which files to scan. Apply the existing adjustment
+  once after the last merge. Preserve file filtering, cursor semantics,
+  the response shape and the public API.
+- Validate the Go suite, query race tests, Rust SDK, cross-language page
+  walks, anchor scenarios, formatting, duplication and audit. Use synthetic
+  data only. Review the paging spec and ledgers. Delayed source timestamps
+  beyond the learned slack are independent of this regression.
+
+Fix and validation
+
+- Go and Rust now adjust same-file display timestamps once when the file
+  loop ends. The merge and file eligibility checks use the original row
+  times. This removes a pass over retained rows at each intermediate
+  merge without changing reader lifetime or adding storage.
+- The new on-disk tests in both SDKs use four files with three rows tied
+  at 10 seconds, two in the same file. Before the fix each test returned
+  six of seven rows. Both now pass, including the one-microsecond
+  display adjustment in each direction.
+- The two Function wrappers returned all seven distinct messages exactly
+  once for forward pages of two and backward pages of three in full,
+  `data_only` and delta queries. Across eight page walks the SDKs agreed
+  on all 23 pages, including the original long-file case. Both passed
+  all four scenarios in `tests/netdata_function/run_anchor_regression.py`.
+- From `go/`, `go test -count=1 ./...`, `go vet ./journal` and
+  `go test -race -count=1 -run 'Test(Netdata|QueryCloses|Explorer)' ./journal`
+  passed. On Linux arm64, `cargo test --locked --offline -p systemd-journal-sdk`
+  passed all 271 tests. Formatting, whitespace and duplication checks passed.
+- Self-review found one production adjustment call per language after all
+  merges. File eligibility, anchor comparisons and payload reads keep
+  their existing owners. No process or host access was added. The tests
+  use synthetic entries and the evidence contains no private data.
+- Clarified the final adjustment in `systemd-journal-plugin-facets.md`
+  and updated both ledgers. The existing public paging contract and
+  workflow are unchanged, so the README, guide, help, project skills and
+  `AGENTS.md` need no change. The SOW audit reported
+  `SOW initialization complete and clean`. No open findings remain for
+  this regression.

@@ -112,8 +112,8 @@ None.
 ## Recently Closed Or Completed
 
 - SOW-0193 - Forward Pages Over Overlapping Files, completed 2026-12-25.
-  Forward `data_only` pages in Go and Rust no longer leave out rows of a file
-  that starts earlier and ends later than another one.
+  Go and Rust check each file separately and preserve tied rows through
+  the final merge before adjusting their display timestamps.
 
 - SOW-0192 - Rust Query Rows With One Open Per File, completed 2026-12-25.
   Rust reads selected entries at recorded offsets, opening each path once

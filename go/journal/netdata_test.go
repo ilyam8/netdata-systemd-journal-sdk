@@ -848,6 +848,27 @@ func TestNetdataForwardPagesReadALongFileAmongShortOnes(t *testing.T) {
 	}
 }
 
+func TestNetdataPagesKeepTiedRowsAcrossFileMerges(t *testing.T) {
+	const second = uint64(1_000_000)
+	dir := t.TempDir()
+	writeRowPayloadsTestJournal(t, filepath.Join(dir, "z.journal"), 10*second)
+	writeRowPayloadsTestJournal(t, filepath.Join(dir, "a.journal"), 10*second, 10*second, 11*second)
+	writeRowPayloadsTestJournal(t, filepath.Join(dir, "late.journal"), 30*second)
+	writeRowPayloadsTestJournal(t, filepath.Join(dir, "long.journal"), 12*second, 50*second)
+
+	// All three rows at 10s must survive the next merge. Only the displayed
+	// timestamp of the second row in a.journal moves by one microsecond.
+	at := func(seconds uint64) uint64 { return rowPayloadsTestTime + seconds*second }
+	forward := collectNetdataPages(t, dir, "forward", 2)
+	assertUint64Slice(t, forward.timestamps, []uint64{
+		at(10), at(10) + 1, at(10), at(12), at(11), at(50), at(30),
+	})
+	backward := collectNetdataPages(t, dir, "backward", 3)
+	assertUint64Slice(t, backward.timestamps, []uint64{
+		at(50), at(30), at(12), at(11), at(10), at(10) - 1, at(10),
+	})
+}
+
 func TestNetdataFunctionBoundaryExpansionDoesNotReportMoreRows(t *testing.T) {
 	dir := t.TempDir()
 	for _, item := range []struct {

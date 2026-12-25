@@ -549,6 +549,8 @@ where
                 break;
             }
         }
+        // Adjust display timestamps only after every merge has used the raw page boundary.
+        make_row_timestamps_unique_same_file(&mut combined.rows, request.direction);
         combined.expand_row_payloads(|path| {
             FileReader::open_with_options(path, self.config.reader_options)
         });
@@ -2242,7 +2244,6 @@ impl CombinedResult {
     fn sort_and_limit(&mut self, direction: Direction, limit: usize) {
         sort_rows_by_raw_realtime(&mut self.rows, direction);
         retain_boundary_group(&mut self.rows, direction, limit);
-        make_row_timestamps_unique_same_file(&mut self.rows, direction);
         self.stats.rows_returned = self.rows.len() as u64;
     }
 
@@ -5239,6 +5240,35 @@ mod tests {
         );
         // Only a1 and b can have rows of the first page.
         assert_eq!(response["_journal_files"]["matched"], 2);
+    }
+
+    #[test]
+    fn netdata_pages_keep_tied_rows_across_file_merges() {
+        const SECOND: u64 = 1_000_000;
+        let dir = TempDir::new().unwrap();
+        let path = dir.path();
+        write_page_journal(&path.join("z.journal"), 5, &[10 * SECOND]);
+        write_page_journal(
+            &path.join("a.journal"),
+            6,
+            &[10 * SECOND, 10 * SECOND, 11 * SECOND],
+        );
+        write_page_journal(&path.join("late.journal"), 7, &[30 * SECOND]);
+        write_page_journal(&path.join("long.journal"), 8, &[12 * SECOND, 50 * SECOND]);
+
+        // All three rows at 10s must survive the next merge. Only the displayed
+        // timestamp of the second row in a.journal moves by one microsecond.
+        let at = |seconds: u64| ROW_TIME + seconds * SECOND;
+        let forward = collect_netdata_pages(path, Direction::Forward, 2);
+        assert_eq!(
+            forward.timestamps,
+            [at(10), at(10) + 1, at(10), at(12), at(11), at(50), at(30)]
+        );
+        let backward = collect_netdata_pages(path, Direction::Backward, 3);
+        assert_eq!(
+            backward.timestamps,
+            [at(50), at(30), at(12), at(11), at(10), at(10) - 1, at(10)]
+        );
     }
 
     struct NetdataCollectedPages {

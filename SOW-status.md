@@ -28,8 +28,8 @@ None.
 
 ## Done
 
-- `SOW-0193-20261225-forward-page-file-order.md` - completed. Forward pages in
-  Go and Rust return every row of files that overlap in time.
+- `SOW-0193-20261225-forward-page-file-order.md` - completed. Go and Rust
+  preserve tied rows when paging through overlapping files.
 - `SOW-0192-20261225-rust-one-open-per-file.md` - completed.
   Rust expands a page with one open per file and retains unavailable rows.
 

@@ -1039,6 +1039,8 @@ func (f NetdataJournalFunction) exploreFiles(files []netdataSelectedJournalFile,
 			}
 		}
 	}
+	// Adjust display timestamps only after every merge has used the raw page boundary.
+	makeRowTimestampsUniqueSameFile(combined.Rows, request.Direction)
 	combined.expandRowPayloads(f.Config.ReaderOptions)
 	combined.PageCounters = pageWindow.counters()
 	combined.HasPageCounters = true
@@ -1194,7 +1196,6 @@ func (c *netdataCombinedResult) addColumnFields(fields map[string]struct{}) {
 func (c *netdataCombinedResult) sortAndLimit(direction Direction, limit int) {
 	sortRowsByRawRealtime(c.Rows, direction)
 	retainBoundaryGroup(&c.Rows, direction, limit)
-	makeRowTimestampsUniqueSameFile(c.Rows, direction)
 	c.Stats.RowsReturned = uint64(len(c.Rows))
 }
 

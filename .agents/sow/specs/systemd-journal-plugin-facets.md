@@ -448,9 +448,9 @@ matches the Netdata UI one-anchor assumption
   uses the pre-deduplication timestamp at the `limit - 1` index as the
   boundary. Backward pages retain every row whose timestamp is greater than or
   equal to the boundary. Forward pages retain every row whose timestamp is less
-  than or equal to the boundary. Any same-file duplicate timestamp adjustment
-  runs only after that boundary retention, so the cross-file boundary group
-  stays intact.
+  than or equal to the boundary. Each file merge and file selection check
+  uses the original timestamps. The SDK adjusts same-file duplicates for
+  display once, after the final merge, so the boundary group stays intact.
 - Duplicate scalar timestamps across different journal files are preserved as
   equal in the response. Cross-file equal timestamps are the anchor collisions
   the scalar query-wide anchor must represent. Same-file duplicate timestamps
