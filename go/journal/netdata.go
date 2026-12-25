@@ -1360,12 +1360,15 @@ var openRowReader = func(path string, options ReaderOptions) (*Reader, error) {
 }
 
 func readRowPayloads(reader *Reader, row ExplorerRow) ([][]byte, error) {
+	// A rotation can put a new file at the path after the row was selected.
+	if reader.header.fileID != row.fileID {
+		return nil, errRowUnavailable
+	}
 	entry, err := reader.readEntryAt(row.entryOffset)
 	if err != nil {
 		return nil, err
 	}
-	// A rotation can put a new file at the path after the row was selected. An
-	// entry of that file must not lend its fields to the row.
+	// Another entry must never lend its fields to the row.
 	if entry.Cursor != row.Cursor {
 		return nil, errRowUnavailable
 	}

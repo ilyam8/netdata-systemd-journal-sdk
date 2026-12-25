@@ -226,6 +226,7 @@ type ExplorerRow struct {
 	RealtimeUsec uint64
 	Cursor       string
 	Payloads     [][]byte
+	fileID       UUID // with entryOffset, where the row was read
 	entryOffset  uint64
 }
 
@@ -2295,7 +2296,13 @@ func (r *Reader) currentExplorerRow(realtimeUsec uint64, stats *ExplorerStats, r
 		}
 		stats.ReturnedRowExpansions++
 	}
-	return ExplorerRow{RealtimeUsec: realtimeUsec, Cursor: cursor, Payloads: payloads, entryOffset: entryOffset}, nil
+	return ExplorerRow{
+		RealtimeUsec: realtimeUsec,
+		Cursor:       cursor,
+		Payloads:     payloads,
+		fileID:       r.header.fileID,
+		entryOffset:  entryOffset,
+	}, nil
 }
 
 func (r *Reader) seekForExplorer(query ExplorerQuery) error {

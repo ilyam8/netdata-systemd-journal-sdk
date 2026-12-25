@@ -73,7 +73,8 @@ Risks:
 
 - An offset is valid only in the file that was scanned. The cursor check covers
   a file that was replaced: it holds the sequence ID, sequence number, boot,
-  times and hash of the entry.
+  times and hash of the entry. The file ID tells a replaced file from a damaged
+  one.
 
 ## Pre-Implementation Gate
 
@@ -92,7 +93,7 @@ Evidence reviewed:
 Affected contracts and surfaces:
 
 - Netdata Function responses of the Go SDK. No exported API changes;
-  `ExplorerRow` gains an unexported field.
+  `ExplorerRow` gains unexported fields.
 
 Existing patterns to reuse:
 
@@ -109,9 +110,9 @@ Sensitive data handling plan:
 
 Implementation plan:
 
-1. Record the entry offset in the row; group the page's rows by file; read each
-   file with one reader.
-2. Compare the cursor of the entry with the cursor of the row.
+1. Record the file ID and the entry offset in the row; group the page's rows by
+   file; read each file with one reader.
+2. Compare the file ID, and the cursor of the entry with the cursor of the row.
 
 Validation plan:
 
@@ -176,7 +177,8 @@ Implementation:
 
 Reviewers:
 
-- Self-review after local validation; tests are the gate.
+- Self-review after local validation; tests are the gate. One independent
+  read-only review, asked for by the consumer's task.
 
 Failure handling:
 
@@ -208,8 +210,9 @@ Acceptance criteria evidence:
   scan and the read.
 - `TestNetdataRowsAfterTheClockWasSetBack`: fails on `v0.12.0`.
 - `TestQueryClosesRowReaderOnMemoryFault`: a file truncated under the reader.
-- Five mutations fail the tests: an open for each row, no cursor check, no
-  close, a search by time, and an open that loads the entry array.
+- Six mutations fail the tests: an open for each row, no file ID check, no
+  cursor check, no close, a search by time, and an open that loads the entry
+  array.
 
 Tests or equivalent validation:
 
@@ -223,13 +226,13 @@ Tests or equivalent validation:
   order, facets, histogram, paging in both directions, `data_only`, `delta`,
   `tail`, filters, text search and observed-time paging, on 1 to 4 interleaved
   files, compact and regular, with and without compression:
-  - 888 directories, 562 of them damaged at random: 10,523 answers equal. In 133
-    answers the old code showed or lost rows of damaged files: 113 with the
-    fields of another entry and 20 with rows that it could not read. The new
-    answers had no row errors.
-  - 162 directories of intact files whose clock was set back: 951 answers, of
-    which the old code showed 8,530 rows with the fields of another entry. The
-    new answers had them right.
+  - 1,243 directories, 854 of them damaged at random: 14,710 answers equal. In
+    206 more answers the old code was wrong about rows of damaged files: 168
+    with the fields of another entry and 38 with rows that it could not read.
+    The new code read all these rows.
+  - 314 directories of intact files whose clock was set back: 1,657 answers
+    equal. In the others the old code showed 18,587 rows with the fields of
+    another entry. The new code read them right.
 
 Real-use evidence:
 
@@ -239,7 +242,12 @@ Real-use evidence:
 
 Reviewer findings:
 
-- Self-review: none open.
+- An independent read-only review found no blocker. It read 46,984 rows of
+  varied files and 296,573 rows during live rotations, none with the fields of
+  another entry. Fixed: after a rotation the recorded offset usually points into
+  another object, so a healthy file was reported as `corrupt object`. The row now
+  also carries the ID of its file, and the error says that the row is no longer
+  available.
 
 Same-failure scan:
 

@@ -14,7 +14,12 @@ const rowPayloadsTestTime = uint64(1_700_000_000_000_000)
 // names each row after its file and its offset.
 func writeRowPayloadsTestJournal(t *testing.T, path string, offsets ...uint64) {
 	t.Helper()
-	writer, err := Create(path, testOptions())
+	writeRowPayloadsTestJournalWithOptions(t, path, testOptions(), offsets...)
+}
+
+func writeRowPayloadsTestJournalWithOptions(t *testing.T, path string, options Options, offsets ...uint64) {
+	t.Helper()
+	writer, err := Create(path, options)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,6 +143,18 @@ func TestNetdataRowsOfAChangedFileAreReported(t *testing.T) {
 		reason string
 	}{
 		"replaced by a rotation": {
+			change: func(t *testing.T, path string) {
+				if err := os.Rename(path, path+".old"); err != nil {
+					t.Fatal(err)
+				}
+				options := testOptions()
+				options.FileID[0]++
+				options.Compact = !options.Compact // other offsets
+				writeRowPayloadsTestJournalWithOptions(t, path, options, 100, 101)
+			},
+			reason: "selected row is no longer available",
+		},
+		"replaced by other entries at the same offsets": {
 			change: func(t *testing.T, path string) {
 				if err := os.Rename(path, path+".old"); err != nil {
 					t.Fatal(err)
