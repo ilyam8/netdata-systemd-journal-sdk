@@ -1021,6 +1021,9 @@ func (f NetdataJournalFunction) exploreFiles(files []netdataSelectedJournalFile,
 	totalFiles := len(files)
 
 	for index, file := range files {
+		if fileCannotAffectDataPage(&combined, request, file.Order) {
+			continue
+		}
 		if shouldStopBeforeFile(&combined, deadline, options) {
 			break
 		}
@@ -1034,9 +1037,6 @@ func (f NetdataJournalFunction) exploreFiles(files []netdataSelectedJournalFile,
 			if stop {
 				break
 			}
-		}
-		if canStopNetdataFileLoop(combined, request, files, index+1) {
-			break
 		}
 	}
 	combined.expandRowPayloads(f.Config.ReaderOptions)
@@ -1143,12 +1143,6 @@ func applyExplorerStopReason(stopReason ExplorerStopReason, options NetdataFunct
 	combined.TimedOut = stopReason == ExplorerStopTimedOut
 	combined.Cancelled = stopReason == ExplorerStopCancelled
 	return true
-}
-
-func canStopNetdataFileLoop(combined netdataCombinedResult, request netdataRequest, files []netdataSelectedJournalFile, nextIndex int) bool {
-	return request.DataOnly && !request.Delta && !request.Tail &&
-		len(combined.Rows) >= request.Limit &&
-		remainingFilesCannotAffectDataPage(combined, request, files, nextIndex)
 }
 
 func histogramBucketCountForNetdataQuery(query ExplorerQuery) int {
@@ -2416,32 +2410,21 @@ func selectNetdataJournalFiles(paths []string, request netdataRequest, readerOpt
 	return netdataSelectedJournalFiles{Files: selected, FilesAreNewer: filesAreNewer}
 }
 
-func remainingFilesCannotAffectDataPage(combined netdataCombinedResult, request netdataRequest, files []netdataSelectedJournalFile, nextFileIndex int) bool {
-	if nextFileIndex >= len(files) {
-		return true
-	}
-	next := files[nextFileIndex]
-	if len(combined.Rows) == 0 {
+// fileCannotAffectDataPage reports that the page is full and that all entries
+// of the file are beyond its last row. It says nothing about the files after
+// this one. They are in the order of their last entries, so in a forward query
+// a file that starts late can come before a long one that starts early.
+func fileCannotAffectDataPage(combined *netdataCombinedResult, request netdataRequest, order netdataJournalFileOrderInfo) bool {
+	if !request.DataOnly || request.Delta || request.Tail ||
+		len(combined.Rows) == 0 || len(combined.Rows) < request.Limit {
 		return false
 	}
-	switch request.Direction {
-	case DirectionBackward:
-		oldest := combined.Rows[0].Row.RealtimeUsec
-		for _, row := range combined.Rows[1:] {
-			if row.Row.RealtimeUsec < oldest {
-				oldest = row.Row.RealtimeUsec
-			}
-		}
-		return next.Order.MsgLastRealtimeUsec < saturatingSub(oldest, next.Order.JournalVsRealtimeDeltaUsec)
-	default:
-		newest := combined.Rows[0].Row.RealtimeUsec
-		for _, row := range combined.Rows[1:] {
-			if row.Row.RealtimeUsec > newest {
-				newest = row.Row.RealtimeUsec
-			}
-		}
-		return next.Order.MsgFirstRealtimeUsec > saturatingAdd(newest, next.Order.JournalVsRealtimeDeltaUsec)
+	// Merged rows are in page order.
+	last := combined.Rows[len(combined.Rows)-1].Row.RealtimeUsec
+	if request.Direction == DirectionBackward {
+		return order.MsgLastRealtimeUsec < saturatingSub(last, order.JournalVsRealtimeDeltaUsec)
 	}
+	return order.MsgFirstRealtimeUsec > saturatingAdd(last, order.JournalVsRealtimeDeltaUsec)
 }
 
 func journalFileOrderMayOverlapRequest(info netdataJournalFileOrderInfo, request netdataRequest) bool {

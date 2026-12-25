@@ -58,6 +58,7 @@ order; the user may reorder it.
 26. SOW-0175 - Split the journalctl rewrites by responsibility (tracked by user
     decision 2026-11-07; after SOW-0097).
 27. SOW-0192 - Rust query rows with one open per file (completed 2026-12-25).
+28. SOW-0193 - Forward pages over overlapping files (completed 2026-12-25).
 
 ## Current
 
@@ -109,6 +110,10 @@ None.
   Needs a fix-choice decision at activation.
 
 ## Recently Closed Or Completed
+
+- SOW-0193 - Forward Pages Over Overlapping Files, completed 2026-12-25.
+  Forward `data_only` pages in Go and Rust no longer leave out rows of a file
+  that starts earlier and ends later than another one.
 
 - SOW-0192 - Rust Query Rows With One Open Per File, completed 2026-12-25.
   Rust reads selected entries at recorded offsets, opening each path once

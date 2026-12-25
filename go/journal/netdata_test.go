@@ -821,6 +821,33 @@ func TestNetdataFunctionPagesWithAnchorWithoutDuplicateOrMissingRows(t *testing.
 	})
 }
 
+func TestNetdataForwardPagesReadALongFileAmongShortOnes(t *testing.T) {
+	const second = uint64(1_000_000)
+	dir := t.TempDir()
+	// Files are read in the order of their last entries, so b is the last one.
+	writeRowPayloadsTestJournal(t, filepath.Join(dir, "a1.journal"), 1*second, 2*second, 3*second)
+	writeRowPayloadsTestJournal(t, filepath.Join(dir, "a2.journal"), 100*second, 101*second, 102*second)
+	writeRowPayloadsTestJournal(t, filepath.Join(dir, "a3.journal"), 200*second, 201*second)
+	writeRowPayloadsTestJournal(t, filepath.Join(dir, "b.journal"), 4*second, 50*second, 250*second)
+
+	pages := collectNetdataPages(t, dir, "forward", 3)
+	assertStringSlice(t, pages.messages, []string{
+		"a1-3000000", "a1-2000000", "a1-1000000",
+		"a2-100000000", "b-50000000", "b-4000000",
+		"a3-200000000", "a2-102000000", "a2-101000000",
+		"b-250000000", "a3-201000000",
+	})
+
+	response := runNetdataContractRequest(t, dir, map[string]any{
+		"after": float64(1_700_000_000), "before": float64(1_700_000_300), "last": float64(3),
+		"direction": "forward", "data_only": true,
+	})
+	files := anyMap(t, response["_journal_files"])
+	if got := numericUint64(files["matched"]); got != 2 {
+		t.Fatalf("the first page read %d files, want 2: only a1 and b can have its rows", got)
+	}
+}
+
 func TestNetdataFunctionBoundaryExpansionDoesNotReportMoreRows(t *testing.T) {
 	dir := t.TempDir()
 	for _, item := range []struct {

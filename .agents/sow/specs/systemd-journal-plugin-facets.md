@@ -465,6 +465,11 @@ matches the Netdata UI one-anchor assumption
   measured row-by-row k-way multi-file traversal as significantly slower
   than per-file batched query plus merge for many large sources, and the
   per-file batched shape remains the SDK performance contract.
+- Files are read in the order of their last entries. Once a non-tail
+  `data_only` page without `delta` is full, a file is left out when all its
+  entries are beyond the last row of the page, by its header times and slack.
+  Each file is decided separately: in a forward query a file that starts late
+  can come before a long one that starts early.
 - The implementation does not introduce a new request key or response
   cursor token. The existing scalar `anchor` request shape and the existing
   response columns remain the wire contract.

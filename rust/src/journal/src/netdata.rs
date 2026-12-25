@@ -501,6 +501,9 @@ where
         let total_files = files.len();
         for (file_index, file) in files.iter().enumerate() {
             let path = &file.path;
+            if file_cannot_affect_data_page(&combined, request, &file.order) {
+                continue;
+            }
             if should_stop_before_file(&mut combined, deadline, options) {
                 break;
             }
@@ -541,8 +544,6 @@ where
                 result,
                 stop_reason,
                 &mut combined,
-                files,
-                file_index,
                 progress_context(file_index, total_files, started),
             )? {
                 break;
@@ -2917,8 +2918,6 @@ fn finish_explored_file(
     selected: CursorRows,
     stop_reason: Option<ExplorerStopReason>,
     combined: &mut CombinedResult,
-    files: &[SelectedJournalFile],
-    file_index: usize,
     progress: ProgressContext,
 ) -> Result<bool> {
     update_learned_realtime_delta(options, &file.path, &file.order, &selected.result.stats);
@@ -2937,11 +2936,7 @@ fn finish_explored_file(
         }
         return Ok(true);
     }
-    Ok(request.data_only
-        && !request.delta
-        && !request.tail
-        && combined.rows.len() >= request.limit
-        && remaining_files_cannot_affect_data_page(combined, request, files, file_index + 1))
+    Ok(false)
 }
 
 fn file_metadata(
@@ -3051,31 +3046,26 @@ fn select_journal_files_for_request(
     }
 }
 
-fn remaining_files_cannot_affect_data_page(
+/// Reports that the page is full and that all entries of the file are beyond
+/// its last row. It says nothing about the files after this one. They are in
+/// the order of their last entries, so in a forward query a file that starts
+/// late can come before a long one that starts early.
+fn file_cannot_affect_data_page(
     combined: &CombinedResult,
     request: &NetdataRequest,
-    files: &[SelectedJournalFile],
-    next_file_index: usize,
+    order: &JournalFileOrderInfo,
 ) -> bool {
-    let Some(next) = files.get(next_file_index) else {
-        return true;
+    if !request.data_only || request.delta || request.tail || combined.rows.len() < request.limit {
+        return false;
+    }
+    // Merged rows are in page order.
+    let Some(last) = combined.rows.last().map(|row| row.row.realtime_usec) else {
+        return false;
     };
-    let slack = next.order.journal_vs_realtime_delta_usec;
+    let slack = order.journal_vs_realtime_delta_usec;
     match request.direction {
-        Direction::Backward => {
-            let Some(oldest_retained) = combined.rows.iter().map(|row| row.row.realtime_usec).min()
-            else {
-                return false;
-            };
-            next.order.msg_last_realtime_usec < oldest_retained.saturating_sub(slack)
-        }
-        Direction::Forward => {
-            let Some(newest_retained) = combined.rows.iter().map(|row| row.row.realtime_usec).max()
-            else {
-                return false;
-            };
-            next.order.msg_first_realtime_usec > newest_retained.saturating_add(slack)
-        }
+        Direction::Backward => order.msg_last_realtime_usec < last.saturating_sub(slack),
+        Direction::Forward => order.msg_first_realtime_usec > last.saturating_add(slack),
     }
 }
 
@@ -5217,6 +5207,38 @@ mod tests {
                 [format!("MESSAGE=row-{time}").into_bytes()]
             );
         }
+    }
+
+    #[test]
+    fn netdata_forward_pages_read_a_long_file_among_short_ones() {
+        let dir = TempDir::new().unwrap();
+        // Files are read in the order of their last entries, so b is the last one.
+        for (name, file_id, seconds) in [
+            ("a1", 5, &[1, 2, 3][..]),
+            ("a2", 6, &[100, 101, 102]),
+            ("a3", 7, &[200, 201]),
+            ("b", 8, &[4, 50, 250]),
+        ] {
+            let times: Vec<u64> = seconds.iter().map(|second| second * 1_000_000).collect();
+            write_page_journal(&dir.path().join(format!("{name}.journal")), file_id, &times);
+        }
+
+        let pages = collect_netdata_pages(dir.path(), Direction::Forward, 3);
+        assert_eq!(
+            pages.timestamps,
+            [3, 2, 1, 100, 50, 4, 200, 102, 101, 250, 201]
+                .map(|second| ROW_TIME + second * 1_000_000)
+        );
+
+        let response = run_netdata_contract_request(
+            dir.path(),
+            json!({
+                "after": 1_700_000_000, "before": 1_700_000_300, "last": 3,
+                "direction": "forward", "data_only": true,
+            }),
+        );
+        // Only a1 and b can have rows of the first page.
+        assert_eq!(response["_journal_files"]["matched"], 2);
     }
 
     struct NetdataCollectedPages {
