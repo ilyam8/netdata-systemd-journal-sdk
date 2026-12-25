@@ -2,9 +2,9 @@
 
 ## Status
 
-Status: in-progress
+Status: completed
 
-Sub-state: the Go part is implemented and validated. The Rust part waits for the user's decision D1.
+Sub-state: the Go part is implemented, validated and reviewed. Rust follows in SOW-0192 (decision D1).
 
 ## Requirements
 
@@ -126,7 +126,7 @@ Artifact impact plan:
 - Specs: `product-scope.md`, reader contract.
 - End-user/operator docs: `docs/Explorer-And-Netdata-Queries.md`.
 - End-user/operator skills: unaffected.
-- SOW lifecycle: closes after decision D1.
+- SOW lifecycle: closes with the Go part; Rust is SOW-0192.
 - SOW-status.md: updated.
 
 Open-source reference evidence:
@@ -135,7 +135,7 @@ Open-source reference evidence:
 
 Open decisions:
 
-- D1 below. It does not block the Go part.
+- None. D1 below is decided.
 
 ## Implications And Decisions
 
@@ -162,12 +162,13 @@ Recommendation: B. The cost of an ordinary Rust page is small, and Go carries th
 reported problem. The missing rows and the compressed files deserve the Rust work
 soon after.
 
-Selection: pending.
+Selection: B, by the user on 2026-12-25. Go ships first, Rust follows later in
+SOW-0192. This is the staged delivery that `AGENTS.md` asks the user to approve.
 
 ## Plan
 
 1. Go: rows with offsets, one reader for each file.
-2. Rust: after decision D1.
+2. Rust: in SOW-0192, after decision D1.
 
 ## Implementation And Review Plan
 
@@ -265,7 +266,7 @@ Artifact maintenance gate:
 - Specs: `.agents/sow/specs/product-scope.md`.
 - End-user/operator docs: `docs/Explorer-And-Netdata-Queries.md`.
 - End-user/operator skills: none affected.
-- SOW lifecycle: stays in `current/` until decision D1.
+- SOW lifecycle: completed and moved to `done/`; SOW-0192 is open in `pending/`.
 - SOW-status.md: both files updated.
 
 Specs update:
@@ -286,7 +287,8 @@ End-user/operator skills update:
 
 ## Outcome
 
-Pending decision D1.
+Go queries open each file of a page once and read its rows at the recorded
+offsets. A row never shows the fields of another entry.
 
 ## Lessons Extracted
 
@@ -295,5 +297,6 @@ Pending decision D1.
 
 ## Followup
 
+- SOW-0192: the same change in Rust.
 - SOW-0167 keeps the general cost of a Go open. This change removes it only for
   the rows of a page.

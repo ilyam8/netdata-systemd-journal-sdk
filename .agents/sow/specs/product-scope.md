@@ -312,7 +312,7 @@ Reader compatibility:
   the file was replaced, deleted or damaged meanwhile, the row stays on the page
   without fields, the response is partial, and `_journal_files.errors` names the
   file and the cursor. Rust still opens the file for each row and leaves such a
-  row out (SOW-0191).
+  row out (SOW-0192).
 - Reader SDKs should expose a current-entry payload visitor/enumerator hot path
   so consumers that already operate on `FIELD=value` bytes do not need to
   materialize full entry maps.
