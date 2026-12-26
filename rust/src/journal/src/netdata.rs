@@ -5097,7 +5097,7 @@ mod tests {
         let repo_file = RepoFile::from_path(path).unwrap();
         let options = JournalFileOptions::new(test_uuid(1), test_uuid(2), test_uuid(3))
             .with_file_id(test_uuid(file_id))
-            .with_data_hash_table_buckets(64);
+            .with_data_hash_table_buckets(times.len().max(64));
         let mut file = JournalFile::<MmapMut>::create(&repo_file, options).unwrap();
         let mut writer = JournalWriter::new(&mut file, 1, test_uuid(4)).unwrap();
         for (index, time) in times.iter().enumerate() {
@@ -5335,6 +5335,8 @@ mod tests {
         );
         let at = ROW_TIME + 20;
         assert_eq!(response_column_u64s(&page, "timestamp"), [at, at, at - 10]);
+        // The exact filter also matches row-21, one microsecond past the edge.
+        assert_eq!(page["_stats"]["sdk_explorer"]["rows_examined"], 3);
         req["anchor"] = json!(at);
         let next = query.run_directory_request_json(path, &req).unwrap();
         assert_eq!(response_column_strings(&next, "MESSAGE"), ["row-21"]);
@@ -5399,6 +5401,118 @@ mod tests {
                 "pagination",
             ] {
                 assert_eq!(got[key], want[key], "{changes} changed {key}");
+            }
+        }
+    }
+
+    // One earlier candidate, then entries beyond the first file's page edge.
+    fn ordered_overlap_tail(tail: u64) -> Vec<u64> {
+        std::iter::once(99_999_999)
+            .chain(120_000_000..120_000_000 + tail)
+            .collect()
+    }
+
+    // "-1" matches the earlier batch. The misses are inside the old page edge.
+    // The final entry places this file last in the traversal.
+    fn ordered_full_batch_tail(tail: u64) -> Vec<u64> {
+        (10_000_000..10_000_200)
+            .chain(20_000_000..20_000_000 + tail)
+            .chain(std::iter::once(200_000_000))
+            .collect()
+    }
+
+    fn ordered_overlap_fixture(path: &Path, times: Vec<u64>) -> impl FnMut(&str) -> Value + '_ {
+        let first: Vec<_> = (100_000_000..100_000_200).collect();
+        write_page_journal(&path.join("a.journal"), 5, &first);
+        write_page_journal(&path.join("b.journal"), 6, &[115_000_000]);
+        write_page_journal(&path.join("c.journal"), 7, &times);
+        let mut req = ordered_page_request(200);
+        let query = NetdataJournalFunction::systemd_journal_plugin_compatible()
+            .with_ordered_journal_paging();
+        let mut state = TestNetdataState::default();
+        move |filter| {
+            req["query"] = json!(filter);
+            query
+                .run_directory_request_json_with_options(
+                    path,
+                    &req,
+                    NetdataFunctionRunOptions {
+                        state: Some(&mut state),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        }
+    }
+
+    fn check_ordered_overlap(page: &Value, filter: &str) -> u64 {
+        let first = ROW_TIME
+            + match filter {
+                "100000" => 100_000_000,
+                "-1" => 10_000_000,
+                _ => 99_999_999,
+            };
+        let times = response_column_u64s(page, "timestamp");
+        assert_eq!(times, (first..first + 200).rev().collect::<Vec<_>>());
+        assert_eq!(page["partial"], false);
+        page["_stats"]["sdk_explorer"]["rows_examined"]
+            .as_u64()
+            .unwrap()
+    }
+
+    #[test]
+    fn netdata_ordered_forward_scan_bound() {
+        let dir = TempDir::new().unwrap();
+        let mut query = ordered_overlap_fixture(dir.path(), ordered_overlap_tail(512));
+        for filter in ["", "row", "100000"] {
+            assert_eq!(
+                check_ordered_overlap(&query(filter), filter),
+                201,
+                "{filter:?}"
+            );
+        }
+        let batch_dir = TempDir::new().unwrap();
+        let mut batch = ordered_overlap_fixture(batch_dir.path(), ordered_full_batch_tail(512));
+        let page = batch("-1");
+        assert_eq!(check_ordered_overlap(&page, "-1"), 400);
+        let stats = &page["_stats"]["sdk_explorer"];
+        assert_eq!(stats["fts_scans"], 400);
+        assert_eq!(stats["data_payloads_loaded"], 400);
+    }
+
+    #[test]
+    #[ignore = "manual paging benchmark"]
+    fn benchmark_netdata_ordered_forward_overlap() {
+        for tail in [1000, 100_000] {
+            let dir = TempDir::new().unwrap();
+            let batch_dir = TempDir::new().unwrap();
+            let mut overlap = ordered_overlap_fixture(dir.path(), ordered_overlap_tail(tail));
+            let mut batch =
+                ordered_overlap_fixture(batch_dir.path(), ordered_full_batch_tail(tail));
+            for (name, filter) in [
+                ("unfiltered", ""),
+                ("all_hits", "row"),
+                ("no_tail_hits", "100000"),
+                ("full_batch_before_misses", "-1"),
+            ] {
+                let query = if filter == "-1" {
+                    &mut batch
+                } else {
+                    &mut overlap
+                };
+                let examined = check_ordered_overlap(&query(filter), filter);
+                let mut elapsed = Vec::new();
+                for _ in 0..21 {
+                    let start = Instant::now();
+                    let page = query(filter);
+                    elapsed.push(start.elapsed());
+                    check_ordered_overlap(&page, filter);
+                }
+                elapsed.sort_unstable();
+                eprintln!(
+                    "{name}/{tail}: {examined} rows, median {:?}",
+                    elapsed[elapsed.len() / 2]
+                );
             }
         }
     }
