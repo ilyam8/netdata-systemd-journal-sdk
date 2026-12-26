@@ -1054,7 +1054,7 @@ func (f NetdataJournalQuery) exploreFiles(files []netdataSelectedJournalFile, re
 		progress := netdataProgressContext{CurrentFile: index + 1, TotalFiles: totalFiles, Started: started}
 		reader, ok := f.openExplorerFile(file.Path, options, progress, &combined)
 		if ok {
-			stop, err := f.exploreSelectedFile(reader, file, progress, request, pageEnd, deadline, options, pageWindow, samplingState, &combined)
+			stop, err := f.exploreSelectedFile(reader, file, progress, request, orderedForward, pageEnd, deadline, options, pageWindow, samplingState, &combined)
 			if err != nil {
 				return combined, err
 			}
@@ -1074,7 +1074,7 @@ func (f NetdataJournalQuery) exploreFiles(files []netdataSelectedJournalFile, re
 
 func (f NetdataJournalFunction) exploreSelectedFile(
 	reader *Reader, file netdataSelectedJournalFile, progress netdataProgressContext,
-	request netdataRequest, pageEnd *uint64, deadline *time.Time, options NetdataFunctionRunOptions,
+	request netdataRequest, orderedForward bool, pageEnd *uint64, deadline *time.Time, options NetdataFunctionRunOptions,
 	pageWindow *netdataPageWindow, samplingState *explorerSamplingState, combined *netdataCombinedResult,
 ) (bool, error) {
 	closed := false
@@ -1092,6 +1092,8 @@ func (f NetdataJournalFunction) exploreSelectedFile(
 		fileQuery.UseSourceRealtime = false
 	}
 	control := configureNetdataExplorerControl(request, file.Order, deadline, options, progress, pageWindow, samplingState, combined)
+	// In strict order, later rows in this file cannot displace or tie a full batch.
+	control.stopAtBatchLimit = orderedForward
 	result, err := reader.exploreCursorRows(fileQuery, f.Config.ExplorerStrategy, control)
 	stopReason := control.StopReason()
 	closeErr := reader.Close()

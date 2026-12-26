@@ -560,6 +560,7 @@ where
                 &mut reader,
                 request,
                 &query,
+                ordered_forward,
                 deadline,
                 options,
                 &combined,
@@ -630,6 +631,7 @@ where
         reader: &mut FileReader,
         request: &NetdataRequest,
         query: &ExplorerQuery,
+        ordered_forward: bool,
         deadline: Option<Instant>,
         options: &mut NetdataFunctionRunOptions<'_>,
         combined: &CombinedResult,
@@ -644,6 +646,8 @@ where
             emit_explorer_progress(options, combined, explorer_progress, progress);
         };
         let mut control = ExplorerControl::new();
+        // In strict order, later rows in this file cannot displace or tie a full batch.
+        control.stop_at_batch_limit = ordered_forward;
         if request.observed_time_paging {
             control.observed_window =
                 Some((request.after_realtime_usec, request.before_realtime_usec));
@@ -5334,6 +5338,35 @@ mod tests {
         req["anchor"] = json!(at);
         let next = query.run_directory_request_json(path, &req).unwrap();
         assert_eq!(response_column_strings(&next, "MESSAGE"), ["row-21"]);
+    }
+
+    #[test]
+    fn netdata_ordered_forward_batch_stop() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path();
+        write_page_journal(&path.join("a.journal"), 5, &[100, 101, 102]);
+        write_page_journal(&path.join("b.journal"), 6, &[115]);
+        write_page_journal(&path.join("c.journal"), 7, &[10, 11, 12, 20, 21, 22, 200]);
+        write_page_journal(&path.join("d.journal"), 8, &[12, 13, 250]);
+
+        let mut req = ordered_page_request(2);
+        req["anchor"] = json!(ROW_TIME + 10);
+        let query = NetdataJournalFunction::systemd_journal_plugin_compatible()
+            .with_ordered_journal_paging();
+        for filter in ["", "-1"] {
+            req["query"] = json!(filter); // "-1" matches the anchor and both batches, but misses 20..22.
+            let page = query.run_directory_request_json(path, &req).unwrap();
+            assert_eq!(
+                response_column_u64s(&page, "timestamp"),
+                [ROW_TIME + 12, ROW_TIME + 12, ROW_TIME + 11]
+            );
+            assert_eq!(page["partial"], false);
+            // Two rows in a, the anchor and two retained rows in c, then the tie in d.
+            assert_eq!(
+                page["_stats"]["sdk_explorer"]["rows_examined"], 6,
+                "{filter:?}"
+            );
+        }
     }
 
     #[test]

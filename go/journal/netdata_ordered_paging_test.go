@@ -65,6 +65,31 @@ func TestNetdataOrderedForwardBoundary(t *testing.T) {
 	assertStringSlice(t, responseColumnStrings(t, next, "MESSAGE"), []string{"c-21"})
 }
 
+func TestNetdataOrderedForwardBatchStop(t *testing.T) {
+	dir := t.TempDir()
+	writeRowPayloadsTestJournal(t, filepath.Join(dir, "a.journal"), 100, 101, 102)
+	writeRowPayloadsTestJournal(t, filepath.Join(dir, "b.journal"), 115)
+	writeRowPayloadsTestJournal(t, filepath.Join(dir, "c.journal"), 10, 11, 12, 20, 21, 22, 200)
+	writeRowPayloadsTestJournal(t, filepath.Join(dir, "d.journal"), 12, 13, 250)
+
+	req := orderedPageRequest(2)
+	req["anchor"] = rowPayloadsTestTime + 10
+	query := SystemdJournalPluginCompatibleNetdataFunction().WithOrderedJournalPaging()
+	for _, filter := range []string{"", "-1"} {
+		req["query"] = filter // "-1" matches the anchor and both batches, but misses 20..22.
+		page, err := query.RunDirectoryRequestJSON(dir, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertStringSlice(t, responseColumnStrings(t, page, "MESSAGE"), []string{"d-12", "c-12", "c-11"})
+		// Two rows in a, the anchor and two retained rows in c, then the tie in d.
+		stats := page["_stats"].(map[string]any)["sdk_explorer"].(ExplorerStats)
+		if stats.RowsExamined != 6 || page["partial"] != false {
+			t.Errorf("filter %q: examined %d rows, partial %v, want 6 and false", filter, stats.RowsExamined, page["partial"])
+		}
+	}
+}
+
 func TestNetdataOrderedOtherQueries(t *testing.T) {
 	dir := t.TempDir()
 	writeRowPayloadsTestJournal(t, filepath.Join(dir, "a.journal"), 10, 20)
