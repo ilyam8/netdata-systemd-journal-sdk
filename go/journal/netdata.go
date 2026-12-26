@@ -291,8 +291,10 @@ func (f NetdataJournalFunction) WithObservedTimePaging() NetdataJournalQuery {
 // WithOrderedJournalPaging pages forward across overlapping application logs.
 // In each file journal realtime must strictly increase and must equal the
 // effective timestamp (no earlier _SOURCE_REALTIME_TIMESTAMP). Different
-// files may share timestamps. The SDK trusts these guarantees without scanning
-// to validate them. Only forward data-only queries without delta or tail change.
+// files may share timestamps. If caller state supplies MsgFirstRealtimeUsec,
+// it must be at or before the file's first journal timestamp. Leave it nil
+// to use the journal header. The SDK trusts these guarantees without scanning.
+// Only forward data-only queries without delta or tail change.
 func (f NetdataJournalFunction) WithOrderedJournalPaging() NetdataJournalQuery {
 	return NetdataJournalQuery{NetdataJournalFunction: f, paging: netdataPagingOrdered}
 }

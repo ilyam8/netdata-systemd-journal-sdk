@@ -394,7 +394,9 @@ where
     /// Page forward across overlapping application logs. Within each file,
     /// journal realtime must strictly increase and equal the effective timestamp
     /// (no earlier `_SOURCE_REALTIME_TIMESTAMP`). Different files may share
-    /// timestamps. The SDK trusts these guarantees without a validation scan.
+    /// timestamps. If caller state supplies `msg_first_realtime_usec`, it must
+    /// be at or before the file's first journal timestamp. Leave it as `None`
+    /// to use the journal header. The SDK trusts these guarantees without scanning.
     /// Only forward data-only queries without delta or tail change.
     pub fn with_ordered_journal_paging(mut self) -> Self {
         self.paging = PagingMode::Ordered;
